@@ -23,6 +23,19 @@ private enum ReviewFilter: String, CaseIterable {
     case similar = "Similar photos"
 }
 
+private extension PhotoListOrder {
+    var label: LocalizedStringKey {
+        switch self {
+        case .imported: "Import Order"
+        case .topPicks: "Top Picks"
+        case .visionScore: "Vision Score"
+        case .stars: "Stars"
+        case .captureDate: "Capture Date"
+        case .fileName: "File Name"
+        }
+    }
+}
+
 private struct MetadataDraft: Equatable {
     var metadata: PhotoMetadata
     var keywords: String
@@ -65,44 +78,51 @@ private final class Workspace: ObservableObject {
     @Published private(set) var immichConnection: ImmichConnection?
     @Published var selection: String?
     @Published var marked = Set<String>()
+    @Published var topPicks: (ranks: [String: Int], filters: TopPicksPanel.Filters)?
     @Published var drafts: [String: MetadataDraft] = [:]
     @Published var matches: [String: [String]] = [:]
     @Published var activity: String?
+    @Published private(set) var scanProgress: ScanProgress?
     @Published var status = ""
     @Published var alert: String?
     @Published var sourceName = ""
     @Published var duplicates = false
+    @Published var subjectPalette = false
     @Published var allowICloud = false
     @Published var photosLimit = 50
     @Published var photosPage = 1
 
+    private var analyzer: LocalVisionAnalyzer {
+        LocalVisionAnalyzer(includeDuplicates: duplicates, includeSubjectPalette: subjectPalette)
+    }
+
     func openFolder() {
         guard let url = chooseFolder("Scan Folder") else { return }
-        let analyzer = LocalVisionAnalyzer(includeDuplicates: duplicates)
-        load("Scanning \(url.lastPathComponent)…", source: url.lastPathComponent) {
-            try PhotoScanner(analyzer: analyzer).scan(folder: url)
+        let analyzer = analyzer
+        load("Scanning \(url.lastPathComponent)…", source: url.lastPathComponent) { onProgress in
+            try PhotoScanner(analyzer: analyzer).scan(folder: url, onProgress: onProgress)
         }
     }
 
     func openPhotos() {
-        let scanner = PhotoScanner(analyzer: LocalVisionAnalyzer(includeDuplicates: duplicates))
+        let scanner = PhotoScanner(analyzer: analyzer)
         let limit = photosLimit
         let offset = (photosPage - 1) * limit
         let download = allowICloud
-        load("Reading Apple Photos…", source: "Apple Photos") {
-            try await ApplePhotos.scan(scanner: scanner, limit: limit, offset: offset, allowICloud: download)
+        load("Reading Apple Photos…", source: "Apple Photos") { onProgress in
+            try await ApplePhotos.scan(scanner: scanner, limit: limit, offset: offset, allowICloud: download, onProgress: onProgress)
         }
     }
 
     func openImmich(_ review: Review, album: ImmichAlbum, connection: ImmichConnection) {
-        load("Opening Immich review…", source: album.albumName, connection: connection) { review }
+        load("Opening Immich review…", source: album.albumName, connection: connection) { _ in review }
     }
 
     func openReview() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.json]
         if panel.runModal() == .OK, let url = panel.url {
-            load("Opening review…", source: url.deletingPathExtension().lastPathComponent) { try Review.read(url) }
+            load("Opening review…", source: url.deletingPathExtension().lastPathComponent) { _ in try Review.read(url) }
         }
     }
 
@@ -137,20 +157,17 @@ private final class Workspace: ObservableObject {
         if enabled { marked.insert(id) } else { marked.remove(id) }
     }
 
-    func approveMarked() {
-        guard let review, checkForDrafts() else { return }
-        let ids = marked
-        activity = "Approving photos…"
-        Task {
-            defer { activity = nil }
-            do {
-                self.review = try await Task.detached(priority: .userInitiated) {
-                    try TagVocabulary().approve(review, ids: ids)
-                }.value
-                status = "Approved \(ids.count) photos and updated your tag vocabulary."
-                marked.subtract(ids)
-            } catch { alert = error.localizedDescription }
+    func approve(_ ids: Set<String>, expected: [String: PhotoMetadata]) async throws -> [PhotoEntry] {
+        guard let review, drafts.isEmpty else {
+            throw WorkflowError.message("Save or discard unsaved metadata edits first.")
         }
+        let updated = try await Task.detached(priority: .userInitiated) {
+            try TagVocabulary().approve(review, ids: ids, expected: expected)
+        }.value
+        self.review = updated
+        status = "Approved \(ids.count) photos and updated your tag vocabulary."
+        marked.subtract(ids)
+        return updated.photos.filter { ids.contains($0.id) }
     }
 
     func revoke(_ id: String) {
@@ -176,6 +193,12 @@ private final class Workspace: ObservableObject {
 
     func setFavorite(_ id: String, members: [String]) {
         review?.setFavorite(id, in: members)
+    }
+
+    func applyCaptions(_ result: CaptionBatch) {
+        guard let review else { return }
+        self.review = result.applying(to: review)
+        status = "Received \(result.captions.count) descriptions. Review changes before approval."
     }
 
     func export(alongside: Bool) {
@@ -214,25 +237,39 @@ private final class Workspace: ObservableObject {
         return true
     }
 
-    private func load(_ label: String, source: String, connection: ImmichConnection? = nil, operation: @escaping @Sendable () async throws -> Review) {
-        guard checkForDrafts() else { return }
+    private func load(
+        _ label: String, source: String, connection: ImmichConnection? = nil,
+        operation: @escaping @Sendable (ScanProgressHandler?) async throws -> Review
+    ) {
+        guard activity == nil, checkForDrafts() else { return }
         activity = label
+        let (updates, continuation) = AsyncStream<ScanProgress>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let loading = Task.detached(priority: .userInitiated) {
+            defer { continuation.finish() }
+            let review = try await operation { continuation.yield($0) }
+            if review.photos.contains(where: { $0.analysis.featurePrint?.isEmpty == false }) {
+                continuation.yield(ScanProgress(.groupingSimilarPhotos))
+            }
+            let groups = review.duplicateGroups()
+            let links = Dictionary(uniqueKeysWithValues: groups.flatMap { group in
+                group.map { ($0, group) }
+            })
+            return (review, links)
+        }
         Task {
-            defer { activity = nil }
+            defer {
+                scanProgress = nil
+                activity = nil
+            }
+            for await update in updates { scanProgress = update }
             do {
-                let (result, matches) = try await Task.detached(priority: .userInitiated) {
-                    let review = try await operation()
-                    let groups = review.duplicateGroups()
-                    let links = Dictionary(uniqueKeysWithValues: groups.flatMap { group in
-                        group.map { ($0, group) }
-                    })
-                    return (review, links)
-                }.value
+                let (result, matches) = try await loading.value
                 review = result
                 immichConnection = connection
                 self.matches = matches
                 sourceName = source
                 marked.removeAll()
+                topPicks = nil
                 selection = result.photos.first?.id
                 status = "\(result.photos.count) photos · \(result.analyzed) analyzed · \(result.reused) cached"
             } catch { alert = error.localizedDescription }
@@ -241,7 +278,7 @@ private final class Workspace: ObservableObject {
 }
 
 private enum ReviewPanel: String, Identifiable {
-    case searches, tags, editing, content, immich, immichSource
+    case approval, searches, tags, editing, content, topPicks, captions, immich, immichSource
     var id: String { rawValue }
 }
 
@@ -249,10 +286,14 @@ private enum ReviewPanel: String, Identifiable {
 private struct WorkspaceView: View {
     @StateObject private var workspace = Workspace()
     @State private var filter: ReviewFilter = .all
+    @State private var order: PhotoListOrder = .imported
+    @State private var ascending = false
+    @State private var showLargePreview = false
+    @State private var previewSelection: String?
     @State private var query = ""
     @State private var photosOptions = false
     @State private var showIssues = false
-    @State private var confirmApproval = false
+    @State private var approvalIDs = Set<String>()
     @State private var confirmAlongside = false
     @State private var toolsPanel: ReviewPanel?
     @State private var preferences = ReviewPreferences()
@@ -274,12 +315,11 @@ private struct WorkspaceView: View {
     }
 
     var body: some View {
+        let visible = visible
+        let (listed, ranks) = arranged(visible)
         NavigationSplitView {
             VStack(spacing: 0) {
-                Picker("Show", selection: $filter) {
-                    ForEach(ReviewFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }
-                .padding(12)
+                listControls(pickCount: listed.prefix { ranks[$0.id] != nil }.count)
                 if let savedSearch {
                     HStack {
                         Text(savedSearch.name).font(.callout).lineLimit(1)
@@ -287,32 +327,19 @@ private struct WorkspaceView: View {
                         Button("Clear Filter", systemImage: "xmark.circle") { self.savedSearch = nil }.labelStyle(.iconOnly)
                     }.padding(.horizontal, 12).padding(.bottom, 8)
                 }
-                List(visible, selection: $workspace.selection) { entry in
-                    HStack(spacing: 10) {
-                        Toggle("Mark \(entry.displayName) for approval", isOn: Binding(
-                            get: { workspace.marked.contains(entry.id) },
-                            set: { workspace.mark(entry.id, enabled: $0) }
-                        ))
-                        .toggleStyle(.checkbox)
-                        .labelsHidden()
-                        Thumbnail(url: entry.file, pixels: 120)
-                            .frame(width: 52, height: 42)
-                            .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(entry.displayName).lineLimit(1)
-                            Text(entry.metadata.category.isEmpty ? entry.relativePath : entry.metadata.category)
-                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        Spacer(minLength: 0)
-                        if workspace.drafts[entry.id] != nil {
-                            Image(systemName: "pencil.circle.fill").foregroundStyle(.orange)
-                                .accessibilityLabel("Unsaved edits")
-                        } else if entry.approved {
-                            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                                .accessibilityLabel("Approved")
-                        }
+                ScrollViewReader { proxy in
+                    List(listed, selection: $workspace.selection) { entry in
+                        photoRow(entry, rank: ranks[entry.id]).tag(entry.id).id(entry.id)
                     }
-                    .tag(entry.id)
+                    .onChange(of: order) { _, _ in
+                        if let id = listed.first?.id { proxy.scrollTo(id, anchor: .top) }
+                    }
+                    .onChange(of: ascending) { _, _ in
+                        if let id = listed.first?.id { proxy.scrollTo(id, anchor: .top) }
+                    }
+                    .onChange(of: workspace.topPicks?.ranks) { _, _ in
+                        if order == .topPicks, let id = listed.first?.id { proxy.scrollTo(id, anchor: .top) }
+                    }
                 }
                 HStack {
                     Button("Mark Visible") { workspace.marked.formUnion(visible.map(\.id)) }
@@ -328,8 +355,10 @@ private struct WorkspaceView: View {
         } detail: {
             VStack(spacing: 0) {
                 if let entry = photos.first(where: { $0.id == workspace.selection }) {
-                    PhotoInspector(entry: entry, workspace: workspace, aliases: preferences.aliases)
-                        .id(entry.id)
+                    PhotoInspector(entry: entry, workspace: workspace, aliases: preferences.aliases) {
+                        previewSelection = entry.id
+                        showLargePreview = true
+                    }.id(entry.id)
                 } else {
                     ContentUnavailableView {
                         Label("Choose photos to review", systemImage: "photo.on.rectangle.angled")
@@ -337,12 +366,15 @@ private struct WorkspaceView: View {
                         Text("Open a folder, a photo library, an Immich album, or a saved review.")
                     } actions: {
                         Button("Open Folder…", action: workspace.openFolder).buttonStyle(.borderedProminent)
+                        Button("Open Immich Album…", action: openImmich)
                     }
                 }
                 if workspace.review != nil || workspace.activity != nil {
                     Divider()
                     HStack {
-                        if let activity = workspace.activity {
+                        if let progress = workspace.scanProgress {
+                            ScanProgressView(progress: progress).frame(maxWidth: 420)
+                        } else if let activity = workspace.activity {
                             ProgressView().controlSize(.small)
                             Text(activity)
                         } else {
@@ -366,22 +398,30 @@ private struct WorkspaceView: View {
                 Menu("Open", systemImage: "folder") {
                     Button("Folder…", action: workspace.openFolder).keyboardShortcut("o")
                     Button("Apple Photos…") { photosOptions = true }
+                    Button("Immich Album…", action: openImmich)
                     Button("Saved Review…", action: workspace.openReview)
                     Divider()
                     Toggle("Find Similar Photos", isOn: $workspace.duplicates)
+                    Toggle("Analyze Foreground Palette", isOn: $workspace.subjectPalette)
                 }
                 Button {
-                    confirmApproval = true
+                    if workspace.checkForDrafts() {
+                        approvalIDs = workspace.marked
+                        toolsPanel = .approval
+                    }
                 } label: {
-                    Label("Approve \(workspace.marked.count) Marked", systemImage: "checkmark.circle")
+                    Label("Review \(workspace.marked.count) Marked…", systemImage: "checkmark.circle")
                 }
                 .disabled(workspace.marked.isEmpty)
                 Menu("Tools", systemImage: "slider.horizontal.3") {
+                    Button("Top Picks…", action: openTopPicks)
+                        .disabled(visible.isEmpty)
                     Button("Saved Searches…") { toolsPanel = .searches }
                     Button("Tag Synonyms…") { toolsPanel = .tags }
                     Button("Find by Content…") { toolsPanel = .content }.disabled(photos.isEmpty)
                     Divider()
                     Button("Edit Marked Photos…") { toolsPanel = .editing }.disabled(workspace.marked.isEmpty || !workspace.drafts.isEmpty)
+                    Button("Describe Marked with Claude…") { toolsPanel = .captions }.disabled(workspace.marked.isEmpty || !workspace.drafts.isEmpty)
                     Button("Preview Marked in Immich…") { toolsPanel = .immich }.disabled(workspace.marked.isEmpty || !workspace.drafts.isEmpty)
                 }
                 Menu("Export", systemImage: "square.and.arrow.up") {
@@ -402,6 +442,11 @@ private struct WorkspaceView: View {
         }
         .sheet(item: $toolsPanel) { panel in
             switch panel {
+            case .approval:
+                if let review = workspace.review {
+                    ApprovalPanel(review: review, photos: photos.filter { approvalIDs.contains($0.id) },
+                                  aliases: preferences.aliases, connection: workspace.immichConnection, approve: workspace.approve)
+                }
             case .searches: SavedSearchPanel(preferences: $preferences) { savedSearch = $0 }
             case .tags: TagAliasPanel(preferences: $preferences, photos: photos)
             case .editing:
@@ -409,13 +454,30 @@ private struct WorkspaceView: View {
                     try workspace.applyBatchEdit(edit, aliases: preferences.aliases)
                 }
             case .content: ContentSearchPanel(photos: photos) { workspace.marked.formUnion($0) }
+            case .topPicks:
+                if let review = workspace.review {
+                    TopPicksPanel(
+                        review: review, candidates: visible, aliases: preferences.aliases,
+                        filters: workspace.topPicks?.filters ?? TopPicksPanel.Filters(deduplicate: workspace.duplicates),
+                        mark: { workspace.marked.formUnion($0) }, useInList: useTopPicks
+                    )
+                }
+            case .captions:
+                CaptionPanel(photos: photos.filter { workspace.marked.contains($0.id) }, apply: workspace.applyCaptions)
             case .immich:
                 ImmichBatchPanel(photos: photos.filter { workspace.marked.contains($0.id) }, aliases: preferences.aliases, connection: workspace.immichConnection)
             case .immichSource:
-                ImmichSourcePanel(aliases: preferences.aliases, findSimilar: workspace.duplicates, connection: workspace.immichConnection, open: workspace.openImmich)
+                ImmichSourcePanel(aliases: preferences.aliases, findSimilar: workspace.duplicates, subjectPalette: workspace.subjectPalette,
+                                  connection: workspace.immichConnection, open: workspace.openImmich)
             }
         }
         .sheet(isPresented: $photosOptions) { photosSheet }
+        .sheet(isPresented: $showLargePreview, onDismiss: {
+            if let previewSelection { workspace.selection = previewSelection }
+        }) {
+            let previewPhotos = listed.contains { $0.id == previewSelection } ? listed : photos.filter { $0.id == previewSelection }
+            LargePhotoPreview(photos: previewPhotos, selection: $previewSelection, ranks: ranks)
+        }
         .sheet(isPresented: $showIssues) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Scan Issues").font(.headline)
@@ -430,11 +492,6 @@ private struct WorkspaceView: View {
             }
             .padding().frame(width: 620, height: 400)
         }
-        .confirmationDialog("Approve \(workspace.marked.count) marked photos?", isPresented: $confirmApproval, titleVisibility: .visible) {
-            Button("Approve Marked", action: workspace.approveMarked)
-        } message: {
-            Text("Approved metadata is eligible for XMP export and optional Immich actions.")
-        }
         .confirmationDialog("Write XMP sidecars next to the originals?", isPresented: $confirmAlongside, titleVisibility: .visible) {
             Button("Write Sidecars") { workspace.export(alongside: true) }
         }
@@ -443,6 +500,113 @@ private struct WorkspaceView: View {
         } message: {
             Text(workspace.alert ?? "")
         }
+    }
+
+    private func arranged(_ photos: [PhotoEntry]) -> ([PhotoEntry], [String: Int]) {
+        guard order == .topPicks else { return (order.sorted(photos, ascending: ascending), [:]) }
+        if let ranks = workspace.topPicks?.ranks {
+            return (order.sorted(photos, ascending: false, pickRanks: ranks), ranks)
+        }
+        let sorted = PhotoListOrder.visionScore.sorted(photos, ascending: false)
+        let picks = sorted.prefix(PhotoSelectionOptions().limit).prefix { $0.analysis.aestheticScore?.isFinite == true }
+        let ranks = Dictionary(uniqueKeysWithValues: picks.enumerated().map { ($0.element.id, $0.offset + 1) })
+        return (sorted, ranks)
+    }
+
+    private func listControls(pickCount: Int) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 7) {
+                GridRow {
+                    Text("Show")
+                    Picker("Show", selection: $filter) {
+                        ForEach(ReviewFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }.labelsHidden().frame(maxWidth: .infinity)
+                }
+                GridRow {
+                    Text("Sort by")
+                    HStack(spacing: 6) {
+                        Picker("Sort by", selection: Binding(get: { order }, set: { next in
+                            order = next
+                            ascending = next.defaultAscending
+                        })) {
+                            ForEach(PhotoListOrder.allCases, id: \.self) { Text($0.label).tag($0) }
+                        }.labelsHidden().frame(maxWidth: .infinity)
+                        if order.allowsDirection {
+                            Button(ascending ? "Ascending" : "Descending", systemImage: ascending ? "arrow.up" : "arrow.down") {
+                                ascending.toggle()
+                            }.labelStyle(.iconOnly).help("Reverse sort order")
+                        }
+                    }
+                }
+            }.font(.callout)
+            if order == .topPicks {
+                HStack {
+                    Text(pickCount == 0 ? "No Top Picks here" : "\(pickCount) picks first")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Settings…", systemImage: "slider.horizontal.3", action: openTopPicks)
+                        .controlSize(.small).disabled(visible.isEmpty).help("Top Picks settings")
+                }
+            }
+        }.padding(12)
+    }
+
+    private func photoRow(_ entry: PhotoEntry, rank: Int?) -> some View {
+        HStack(spacing: 10) {
+            Toggle("Mark \(entry.displayName) for approval", isOn: Binding(
+                get: { workspace.marked.contains(entry.id) },
+                set: { workspace.mark(entry.id, enabled: $0) }
+            )).toggleStyle(.checkbox).labelsHidden()
+            Thumbnail(url: entry.file, pixels: 120)
+                .frame(width: 52, height: 42)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(entry.displayName).lineLimit(1)
+                rowDetail(entry).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if let rank {
+                Text("#\(rank)").font(.caption.monospacedDigit().weight(.semibold))
+                    .padding(.horizontal, 5).padding(.vertical, 2)
+                    .background(.quaternary, in: Capsule())
+                    .accessibilityLabel("Top Pick \(rank)")
+            }
+            if workspace.drafts[entry.id] != nil {
+                Image(systemName: "pencil.circle.fill").foregroundStyle(.orange).accessibilityLabel("Unsaved edits")
+            } else if entry.approved {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityLabel("Approved")
+            }
+        }
+    }
+
+    @ViewBuilder private func rowDetail(_ entry: PhotoEntry) -> some View {
+        switch order {
+        case .topPicks, .visionScore:
+            if let score = entry.analysis.aestheticScore, score.isFinite {
+                Text("Vision score \(score, format: .number.precision(.fractionLength(2)))")
+            } else { Text("No Vision score") }
+        case .stars:
+            if let rating = entry.metadata.rating { Label("\(rating) / 5", systemImage: "star.fill") }
+            else { Text("Unrated") }
+        case .captureDate:
+            Text(entry.metadata.capturedAt.isEmpty ? "No capture date" : entry.metadata.capturedAt.replacingOccurrences(of: "T", with: " "))
+        case .imported, .fileName:
+            Text(entry.metadata.category.isEmpty ? entry.relativePath : entry.metadata.category)
+        }
+    }
+
+    private func openTopPicks() {
+        if workspace.checkForDrafts() { toolsPanel = .topPicks }
+    }
+
+    private func useTopPicks(_ selection: PhotoSelection, filters: TopPicksPanel.Filters) {
+        workspace.topPicks = (ranks: selection.ranks, filters: filters)
+        order = .topPicks
+        workspace.selection = selection.photos.first?.id
+    }
+
+    private func openImmich() {
+        if workspace.checkForDrafts() { toolsPanel = .immichSource }
     }
 
     private var photosSheet: some View {
@@ -471,6 +635,7 @@ private struct PhotoInspector: View {
     let entry: PhotoEntry
     @ObservedObject var workspace: Workspace
     let aliases: [TagAlias]
+    let enlarge: () -> Void
     @State private var showImmich = false
     @State private var showComparison = false
     private var comparePhotos: [PhotoEntry] {
@@ -500,11 +665,17 @@ private struct PhotoInspector: View {
                             .help("Aesthetics and comparison are estimated from the preview.")
                     }
                 }
-                Thumbnail(url: entry.file, pixels: 1400)
-                    .frame(maxWidth: .infinity).frame(height: 330)
-                    .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 10))
-                if comparePhotos.count >= 2 {
-                    Button("Compare Photos…", systemImage: "rectangle.split.2x1") { showComparison = true }
+                Button(action: enlarge) {
+                    Thumbnail(url: entry.file, pixels: 1600)
+                        .frame(maxWidth: .infinity).frame(height: 400)
+                        .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 10))
+                }
+                .buttonStyle(.plain).accessibilityLabel("Enlarge Photo").help("Enlarge this photo")
+                HStack {
+                    Button("Enlarge…", systemImage: "arrow.up.left.and.arrow.down.right", action: enlarge)
+                    if comparePhotos.count >= 2 {
+                        Button("Compare Photos…", systemImage: "rectangle.split.2x1") { showComparison = true }
+                    }
                 }
                 if let group = workspace.matches[entry.id] {
                     Text("Similar Photos").font(.headline)
@@ -659,14 +830,19 @@ private struct AestheticSummary: View {
                     .font(.callout)
                     .help("Estimated from a small preview. Contrast measures the central luma range.")
                     if !appearance.palette.isEmpty {
-                        HStack(spacing: 10) {
-                            ForEach(appearance.palette, id: \.self) { hex in
-                                HStack(spacing: 4) {
-                                    Circle().fill(swatch(hex)).overlay { Circle().strokeBorder(Color.secondary.opacity(0.5), lineWidth: 1) }
-                                        .frame(width: 12, height: 12).accessibilityHidden(true)
-                                    Text(hex).font(.caption.monospaced())
-                                }
-                            }
+                        palette(appearance.palette)
+                    }
+                }
+                if let subject = analysis.subjectPalette {
+                    Text("Foreground \(subject.coverage, format: .percent.precision(.fractionLength(0)))").font(.callout)
+                    palette(subject.colors)
+                }
+                if let labels = analysis.classifications, !labels.isEmpty {
+                    DisclosureGroup("Recognized labels") {
+                        ForEach(labels.indices, id: \.self) { index in
+                            let label = labels[index]
+                            LabeledContent(label.name, value: label.confidence.formatted(.percent.precision(.fractionLength(0))))
+                                .font(.callout)
                         }
                     }
                 }
@@ -674,6 +850,18 @@ private struct AestheticSummary: View {
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    private func palette(_ colors: [String]) -> some View {
+        HStack(spacing: 10) {
+            ForEach(colors, id: \.self) { hex in
+                HStack(spacing: 4) {
+                    Circle().fill(swatch(hex)).overlay { Circle().strokeBorder(Color.secondary.opacity(0.5), lineWidth: 1) }
+                        .frame(width: 12, height: 12).accessibilityHidden(true)
+                    Text(hex).font(.caption.monospaced())
+                }
+            }
         }
     }
 

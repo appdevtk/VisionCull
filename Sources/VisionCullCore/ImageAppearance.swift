@@ -120,15 +120,23 @@ public struct ImageAppearance: Codable, Equatable, Sendable {
 
     #if os(macOS)
     static func read(_ file: URL) -> ImageAppearance? {
+        guard let image = thumbnail(file, pixels: 192), let pixels = rgba(image) else { return nil }
+        return measure(premultipliedRGBA: pixels, width: image.width)
+    }
+
+    static func thumbnail(_ file: URL, pixels: Int) -> CGImage? {
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         let thumbnailOptions = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 192,
+            kCGImageSourceThumbnailMaxPixelSize: pixels,
         ] as CFDictionary
-        guard let source = CGImageSourceCreateWithURL(file as CFURL, sourceOptions),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions),
-              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        guard let source = CGImageSourceCreateWithURL(file as CFURL, sourceOptions) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions)
+    }
+
+    static func rgba(_ image: CGImage) -> [UInt8]? {
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
         let width = image.width
         let height = image.height
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
@@ -140,7 +148,7 @@ public struct ImageAppearance: Codable, Equatable, Sendable {
             context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
             return true
         }
-        return rendered ? measure(premultipliedRGBA: pixels, width: width) : nil
+        return rendered ? pixels : nil
     }
     #endif
 }

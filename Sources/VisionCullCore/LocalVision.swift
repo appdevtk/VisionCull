@@ -1,17 +1,20 @@
 import Foundation
 #if os(macOS)
+import CoreImage
 import Vision
 #endif
 
 public struct LocalVisionAnalyzer: PhotoAnalyzer {
     public let includeDuplicates: Bool
+    public let includeSubjectPalette: Bool
 
-    public init(includeDuplicates: Bool = false) {
+    public init(includeDuplicates: Bool = false, includeSubjectPalette: Bool = false) {
         self.includeDuplicates = includeDuplicates
+        self.includeSubjectPalette = includeSubjectPalette
     }
 
     public var cacheVersion: String {
-        "vision-classification-3/\(ProcessInfo.processInfo.operatingSystemVersionString)/duplicates=\(includeDuplicates)"
+        "vision-classification-4/\(ProcessInfo.processInfo.operatingSystemVersionString)/duplicates=\(includeDuplicates)/subject=\(includeSubjectPalette)"
     }
 
     public func analyze(_ file: URL) throws -> ImageAnalysis {
@@ -26,9 +29,13 @@ public struct LocalVisionAnalyzer: PhotoAnalyzer {
             try handler.perform(requests)
 
             var seen = Set<String>()
-            let labels = (classification.results ?? []).filter { $0.confidence >= 0.15 }
+            let observations = classification.results ?? []
+            let labels = observations.filter { $0.confidence >= 0.15 }
                 .map { $0.identifier.replacingOccurrences(of: "_", with: " ") }
                 .filter { seen.insert($0.lowercased()).inserted }
+            let classifications = observations.filter { $0.confidence >= 0.05 }.map {
+                ImageClassification(name: $0.identifier.replacingOccurrences(of: "_", with: " "), confidence: $0.confidence)
+            }
             let subjects = Array(labels.prefix(5))
             let category = Self.category(for: subjects)
             let observation = includeDuplicates ? features.results?.first : nil
@@ -40,7 +47,9 @@ public struct LocalVisionAnalyzer: PhotoAnalyzer {
                 description: subjects.isEmpty ? "" : "Photo showing " + subjects.prefix(3).joined(separator: ", ") + ".",
                 aestheticScore: aestheticResult?.overallScore, featurePrint: vector,
                 topics: Self.topics(for: Array(labels.prefix(12))), moods: visual?.moodSuggestions,
-                styles: visual?.styleSuggestions, isUtility: aestheticResult?.isUtility, appearance: visual
+                styles: visual?.styleSuggestions, isUtility: aestheticResult?.isUtility, appearance: visual,
+                classifications: classifications,
+                subjectPalette: includeSubjectPalette ? Self.subjectPalette(handler) : nil
             )
         }
         #else
@@ -49,6 +58,26 @@ public struct LocalVisionAnalyzer: PhotoAnalyzer {
     }
 
     #if os(macOS)
+    private static let maskContext = CIContext()
+
+    private static func subjectPalette(_ handler: VNImageRequestHandler) -> SubjectPalette? {
+        let request = VNGenerateForegroundInstanceMaskRequest()
+        guard (try? handler.perform([request])) != nil,
+              let mask = request.results?.first, !mask.allInstances.isEmpty,
+              let buffer = try? mask.generateMaskedImage(ofInstances: mask.allInstances, from: handler, croppedToInstancesExtent: false)
+        else { return nil }
+        let image = CIImage(cvPixelBuffer: buffer)
+        let longest = max(image.extent.width, image.extent.height)
+        guard longest.isFinite, longest > 0 else { return nil }
+        let scale = min(1, 192 / longest)
+        let preview = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        guard let raster = maskContext.createCGImage(preview, from: preview.extent),
+              let pixels = ImageAppearance.rgba(raster),
+              let appearance = ImageAppearance.measure(premultipliedRGBA: pixels) else { return nil }
+        let foreground = stride(from: 3, to: pixels.count, by: 4).reduce(0) { $0 + (pixels[$1] >= 128 ? 1 : 0) }
+        return SubjectPalette(colors: appearance.palette, coverage: Double(foreground) / Double(pixels.count / 4))
+    }
+
     static func featureVector(_ feature: VNFeaturePrintObservation) -> [Float]? {
         switch feature.elementType {
         case .float:
@@ -104,8 +133,14 @@ public struct LocalVisionAnalyzer: PhotoAnalyzer {
 extension Review {
     /// Connected components of cosine-similar Vision observations, highest-scoring image first.
     public func duplicateGroups(minimumSimilarity: Double = 0.92) -> [[String]] {
-        let samples: [(PhotoEntry, [Float])] = photos.compactMap { photo in
-            guard let vector = photo.analysis.featurePrint, !vector.isEmpty else { return nil }
+        Self.duplicateGroups(photos, minimumSimilarity: minimumSimilarity) { $0.analysis.featurePrint }
+    }
+
+    static func duplicateGroups(
+        _ photos: [PhotoEntry], minimumSimilarity: Double, vectorFor: (PhotoEntry) throws -> [Float]?
+    ) rethrows -> [[String]] {
+        let samples: [(PhotoEntry, [Float])] = try photos.compactMap { photo in
+            guard let vector = try vectorFor(photo), !vector.isEmpty else { return nil }
             let norm = sqrt(vector.reduce(Float.zero) { $0 + $1 * $1 })
             guard norm.isFinite, norm > 0 else { return nil }
             return (photo, vector.map { $0 / norm })

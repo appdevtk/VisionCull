@@ -7,7 +7,8 @@ import Photos
 public enum ApplePhotos {
     /// Reads still-photo original resources into the private working cache. iCloud is opt-in.
     public static func scan(
-        scanner: PhotoScanner, limit: Int = 50, offset: Int = 0, allowICloud: Bool = false
+        scanner: PhotoScanner, limit: Int = 50, offset: Int = 0, allowICloud: Bool = false,
+        onProgress: ScanProgressHandler? = nil
     ) async throws -> Review {
         let (end, overflow) = offset.addingReportingOverflow(limit)
         guard limit > 0, offset >= 0, !overflow else {
@@ -25,9 +26,12 @@ public enum ApplePhotos {
         options.fetchLimit = end
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         let assets = PHAsset.fetchAssets(with: .image, options: options)
+        let start = min(offset, assets.count)
+        let total = assets.count - start
+        onProgress?(ScanProgress(.preparingApplePhotos, total: total))
         var issues = [ScanIssue]()
         var inputs = [PhotoInput]()
-        for index in min(offset, assets.count)..<assets.count {
+        for index in start..<assets.count {
             try Task.checkCancellation()
             let asset = assets.object(at: index)
             do {
@@ -35,10 +39,12 @@ public enum ApplePhotos {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                try Task.checkCancellation()
                 issues.append(ScanIssue(path: asset.localIdentifier, message: error.localizedDescription))
             }
+            onProgress?(ScanProgress(.preparingApplePhotos, completed: index - start + 1, total: total))
         }
-        var review = try scanner.inspect(inputs)
+        var review = try scanner.inspect(inputs, onProgress: onProgress)
         review.issues.insert(contentsOf: issues, at: 0)
         return review
         #else

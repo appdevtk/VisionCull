@@ -30,9 +30,20 @@ public struct ImmichBatchPreview: Identifiable, Sendable {
     public let albumID: UUID?
     public let reusedTags: [String]
     public let newTags: [String]
-    public let metadataChanges: [String]
+    public let existingTagsToAttach: [String]
+    public let fieldChanges: [MetadataChange]
     public let problem: String?
     public var isReady: Bool { problem == nil && plan != nil }
+    public var hasChanges: Bool {
+        albumID != nil || !fieldChanges.isEmpty || !newTags.isEmpty || !existingTagsToAttach.isEmpty
+    }
+    public var metadataChanges: [String] {
+        fieldChanges.map { change in
+            let value = change.after ?? ""
+            if let before = change.before, before != value { return "\(change.field): \(before) → \(value)" }
+            return "\(change.field): \(value)"
+        }
+    }
     fileprivate let plan: ImmichClient.Prepared?
 }
 
@@ -164,20 +175,20 @@ public final class ImmichClient: Sendable {
     }
 
     private func preview(_ request: ImmichBatchRequest, plan: Prepared?, problem: String?) -> ImmichBatchPreview {
-        let changes: [String] = plan.map { prepared in
-            prepared.outboundFields.keys.sorted().map { key in
-                let value = prepared.outboundFields[key] ?? ""
-                if let before = prepared.remoteFields[key], before != value {
-                    return "\(key): \(before) → \(value)"
-                }
-                return "\(key): \(value)"
+        let changes: [MetadataChange] = plan.map { prepared in
+            let previous = prepared.remoteFields
+            let proposed = prepared.outboundFields
+            return proposed.keys.sorted().map { key in
+                MetadataChange(field: key, before: previous[key], after: proposed[key])
             }
         } ?? []
+        let pending = plan.map { Self.pendingTags($0.tags, on: $0.asset) } ?? []
         return ImmichBatchPreview(
             id: request.id, path: request.photo.relativePath, assetID: plan?.asset?.id, albumID: plan?.album,
             reusedTags: plan?.tags.filter { $0.id != nil }.map(\.path) ?? [],
             newTags: plan?.tags.filter { $0.id == nil }.map(\.path) ?? [],
-            metadataChanges: changes, problem: problem, plan: plan
+            existingTagsToAttach: pending.filter { $0.id != nil }.map(\.path),
+            fieldChanges: changes, problem: problem, plan: plan
         )
     }
 
@@ -268,7 +279,7 @@ public final class ImmichClient: Sendable {
     private func uploadCheck(_ checksum: String) async throws -> UploadCheck.Result {
         let localID = UUID()
         let reply: UploadCheck = try await send(
-            "POST", "assets/bulk-upload-check", body: ["assets": [["id": localID.uuidString, "checksum": checksum]]]
+            "POST", "assets/bulk-upload-check", body: ["assets": [["id": localID.immichID, "checksum": checksum]]]
         )
         guard reply.results.count == 1, let result = reply.results.first, result.id == localID else {
             throw WorkflowError.message("Immich could not verify the image checksum lookup.")
@@ -277,7 +288,7 @@ public final class ImmichClient: Sendable {
     }
 
     func checkedAsset(_ id: UUID, checksum: String) async throws -> Asset {
-        let asset: Asset = try await send("GET", "assets/\(id.uuidString)")
+        let asset: Asset = try await send("GET", "assets/\(id.immichID)")
         guard asset.id == id, asset.checksum == checksum, asset.type == "IMAGE", !asset.isTrashed else {
             throw WorkflowError.message("Asset \(id) does not match the reviewed image checksum, or is unavailable. Confirm the exact asset in Immich.")
         }
@@ -397,16 +408,16 @@ public final class ImmichClient: Sendable {
     }
 
     func previewImage(_ id: UUID) async throws -> Data {
-        var request = request("GET", path: "assets/\(id.uuidString)/thumbnail")
+        var request = request("GET", path: "assets/\(id.immichID)/thumbnail")
         guard let url = request.url?.appending(queryItems: [
             URLQueryItem(name: "size", value: "preview"),
         ]) else { throw WorkflowError.message("Invalid Immich preview URL.") }
         request.url = url
         request.setValue("image/jpeg, image/webp, image/png", forHTTPHeaderField: "Accept")
         let (data, response) = try await load(request)
-        guard let status = (response as? HTTPURLResponse)?.statusCode, status == 200 else {
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            throw WorkflowError.message("Immich preview returned HTTP \(status).")
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            throw responseError(request, status: status, body: data)
         }
         guard !data.isEmpty, data.count <= 32 * 1024 * 1024 else {
             throw WorkflowError.message("Immich preview was empty or larger than 32 MiB.")
@@ -416,21 +427,34 @@ public final class ImmichClient: Sendable {
 
     private func decode<T: Decodable>(_ result: (Data, URLResponse), request: URLRequest) throws -> T {
         let (data, response) = result
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            throw WorkflowError.message("Immich \(request.httpMethod ?? "") \(request.url?.path ?? "") returned HTTP \(status).")
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            throw responseError(request, status: status, body: data)
         }
         return try JSONDecoder().decode(T.self, from: data)
     }
 
+    private func responseError(_ request: URLRequest, status: Int, body: Data) -> WorkflowError {
+        let summary = "Immich \(request.httpMethod ?? "") \(request.url?.path ?? "") returned HTTP \(status)."
+        guard body.count <= 64 * 1024,
+              let response = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            return .message(summary)
+        }
+        let message = response["message"] as? String ?? (response["message"] as? [String])?.joined(separator: " · ") ?? ""
+        let redacted = message.replacingOccurrences(of: key, with: "[redacted]")
+        let details = redacted.components(separatedBy: .controlCharacters).joined(separator: " ")
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return .message(details.isEmpty ? summary : "\(summary) \(details.prefix(500))")
+    }
+
     private func verifyAlbum(_ id: UUID) async throws {
-        let album: Album = try await send("GET", "albums/\(id.uuidString)")
+        let album: Album = try await send("GET", "albums/\(id.immichID)")
         guard album.id == id else { throw WorkflowError.message("Immich returned a different target album.") }
     }
 
     private func add(_ asset: UUID, to album: UUID) async throws {
         let results: [BulkResult] = try await send(
-            "PUT", "albums/\(album.uuidString)/assets", body: ["ids": [asset.uuidString]]
+            "PUT", "albums/\(album.immichID)/assets", body: ["ids": [asset.immichID]]
         )
         guard results.count == 1, let result = results.first, result.id == asset,
               result.success || result.error == "duplicate" else {
@@ -448,12 +472,11 @@ public final class ImmichClient: Sendable {
             patch["longitude"] = lon
         }
         if !patch.isEmpty {
-            let updated: Asset = try await send("PUT", "assets/\(asset.uuidString)", body: patch)
+            let updated: Asset = try await send("PUT", "assets/\(asset.immichID)", body: patch)
             guard updated.id == asset else { throw WorkflowError.message("Immich returned a different updated asset.") }
         }
 
-        let attached = Set((current.tags ?? []).map { TagRules.pathKey($0.value) })
-        let pending = tags.filter { !attached.contains(TagRules.pathKey($0.path)) }
+        let pending = Self.pendingTags(tags, on: current)
         guard !pending.isEmpty else { return }
         var ids = Set(pending.compactMap(\.id))
         let names = pending.filter { $0.id == nil }.map(\.path)
@@ -467,17 +490,25 @@ public final class ImmichClient: Sendable {
             ids.formUnion(matched.map(\.id))
         }
         let _: TagResult = try await send(
-            "PUT", "tags/assets", body: ["assetIds": [asset.uuidString], "tagIds": ids.map(\.uuidString).sorted()]
+            "PUT", "tags/assets", body: ["assetIds": [asset.immichID], "tagIds": ids.map(\.immichID).sorted()]
         )
-        let verified: Asset = try await send("GET", "assets/\(asset.uuidString)")
+        let verified: Asset = try await send("GET", "assets/\(asset.immichID)")
         let confirmed = Set((verified.tags ?? []).map(\.id))
         guard verified.id == asset, ids.isSubset(of: confirmed) else {
             throw WorkflowError.message("Immich did not confirm all associated tags.")
         }
     }
 
+    private static func pendingTags(_ tags: [PlannedTag], on asset: Asset?) -> [PlannedTag] {
+        let attached = Set((asset?.tags ?? []).map { TagRules.pathKey($0.value) })
+        return tags.filter { !attached.contains(TagRules.pathKey($0.path)) }
+    }
+
     private func planTags(for metadata: PhotoMetadata, current: [Tag]) async throws -> [PlannedTag] {
-        let paths = (metadata.subjects + [metadata.category] + metadata.structuredKeywords).filter { !$0.isEmpty }
+        let grouped = TagGroup.structured.flatMap { group in
+            metadata[keyPath: group.field].map { "\(group.rawValue)/\($0)" }
+        }
+        let paths = (metadata.subjects + [metadata.category] + grouped).filter { !$0.isEmpty }
         guard !paths.isEmpty else { return [] }
         let serverTags: [Tag] = try await send("GET", "tags")
         let currentIDs = Set(current.map(\.id))
@@ -666,7 +697,12 @@ public final class ImmichClient: Sendable {
     }
 }
 
-private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+extension UUID {
+    // Immich's access checks compare UUID strings with the lowercase values returned by PostgreSQL.
+    var immichID: String { uuidString.lowercased() }
+}
+
+final class NoRedirects: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)

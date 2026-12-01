@@ -91,12 +91,14 @@ public struct ContentSearch: Sendable {
     }
 
     #if os(macOS)
-    private func vector(for photo: PhotoEntry, storedIn folder: URL, dimension: Int) throws -> [Double] {
-        if let cached = photo.analysis.featurePrint, cached.count == dimension { return cached.map(Double.init) }
+    func vector(for photo: PhotoEntry, storedIn folder: URL, dimension: Int? = nil) throws -> [Double] {
+        if let cached = photo.analysis.featurePrint, !cached.isEmpty, dimension == nil || cached.count == dimension {
+            return cached.map(Double.init)
+        }
         let version = ProcessInfo.processInfo.operatingSystemVersionString
         let file = folder.appendingPathComponent(PhotoScanner.cacheKey(photo.id + "\n" + version) + ".json")
         if let bytes = try? Data(contentsOf: file), let cached = try? JSONDecoder().decode(PrintCache.self, from: bytes),
-           cached.id == photo.id, cached.revision == photo.revision, cached.vector.count == dimension {
+           cached.id == photo.id, cached.revision == photo.revision, dimension == nil || cached.vector.count == dimension {
             return cached.vector
         }
         let value = try Self.printVector(photo.file)

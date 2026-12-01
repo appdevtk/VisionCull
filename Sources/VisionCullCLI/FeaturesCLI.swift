@@ -123,16 +123,79 @@ extension Command {
         }
     }
 
+    static func select(_ args: [String]) throws {
+        let options = try Options(args, values: [
+            "--limit", "--min-score", "--tags", "--threshold", "--output", "--report", "--contact-sheet", "--cache",
+        ], flags: ["--duplicates", "--exclude-utility", "--rank-prefix"])
+        try options.expect(1)
+        let review = try Review.read(file(options.positionals[0]))
+        var filters = PhotoSelectionOptions()
+        if let limit = options.value("--limit") {
+            guard let count = Int(limit) else { throw WorkflowError.message("--limit must be a positive integer.") }
+            filters.limit = count
+        }
+        if let minimum = options.value("--min-score") {
+            guard let score = Float(minimum) else { throw WorkflowError.message("--min-score must be between −1 and +1.") }
+            filters.minimumScore = score
+        }
+        if options.has("--duplicates") || options.has("--threshold") {
+            guard let threshold = Double(options.value("--threshold") ?? "0.92") else {
+                throw WorkflowError.message("--threshold must be between 0 and 1.")
+            }
+            filters.duplicateSimilarity = threshold
+        }
+        filters.tags = terms(options, "--tags")
+        filters.excludeUtility = options.has("--exclude-utility")
+        let selection = try PhotoSelection.rank(review.photos, options: filters, aliases: preferences(options).aliases, cacheRoot: cache(options))
+        for (index, photo) in selection.photos.enumerated() {
+            let score = String(format: "%.3f", photo.analysis.aestheticScore ?? 0)
+            print("\(index + 1)\t\(score)\t\(photo.relativePath)")
+        }
+        if selection.photos.isEmpty { print("No scored photos matched. Scan with Apple Vision to add scores.") }
+        if let output = options.value("--output") {
+            try selection.copyOriginals(to: file(output), rankPrefix: options.has("--rank-prefix"))
+        }
+        if let report = options.value("--report") { try selection.writeReport(for: review, to: file(report)) }
+        if let sheet = options.value("--contact-sheet") { try selection.writeContactSheet(to: file(sheet)) }
+    }
+
+    static func describe(_ args: [String]) async throws {
+        let options = try Options(args, values: ["--top", "--preset", "--model", "--cache"], flags: ["--all"])
+        guard let path = options.positionals.first else { throw WorkflowError.message("Specify a review file.") }
+        let url = file(path)
+        let revision = try FileRevision.read(url)
+        let review = try Review.read(url)
+        let photos: [PhotoEntry]
+        if let limit = options.value("--top") {
+            guard let count = Int(limit), !options.has("--all"), !options.has("--preset"), options.positionals.count == 1 else {
+                throw WorkflowError.message("Use --top N by itself after the review path.")
+            }
+            var selection = PhotoSelectionOptions()
+            selection.limit = count
+            photos = try PhotoSelection.rank(review.photos, options: selection).photos
+        } else {
+            photos = try selectedPhotos(options, review: review)
+        }
+        guard !photos.isEmpty else { throw WorkflowError.message("Choose at least one photo to describe.") }
+        let environment = ProcessInfo.processInfo.environment
+        let captioner = try ClaudeCaptioner(apiKey: environment["ANTHROPIC_API_KEY"] ?? "", model: options.value("--model") ?? ClaudeCaptioner.defaultModel)
+        let result = try await captioner.describe(photos)
+        for issue in result.issues { print("! \(issue.path): \(issue.message)") }
+        guard !result.captions.isEmpty else { throw WorkflowError.message("No descriptions were generated.") }
+        try write(result.applying(to: review), to: url, revision: revision)
+        print("Received \(result.captions.count) of \(photos.count) descriptions. Review and approve any changes before exporting.")
+    }
+
     static func immichSource(_ args: [String]) async throws {
         let scanning = args.first == "scan"
         let values: Set<String> = scanning ? ["--server", "--cache", "--album", "--review"] : ["--server", "--cache"]
-        let flags: Set<String> = scanning ? ["--duplicates", "--metadata-only"] : []
+        let flags: Set<String> = scanning ? ["--duplicates", "--subject", "--metadata-only"] : []
         let options = try Options(Array(args.dropFirst()), values: values, flags: flags)
         try options.expect(0)
         let client = try remoteClient(options)
         if !scanning {
             for album in try await client.albums() {
-                print("\(album.id.uuidString) \(album.albumName) (\(album.assetCount) assets)")
+                print("\(album.id.uuidString.lowercased()) \(album.albumName) (\(album.assetCount) assets)")
             }
             return
         }
@@ -147,7 +210,9 @@ extension Command {
         }
         let album = try uuid(options.required("--album"), option: "--album")
         let analyzer: any PhotoAnalyzer = options.has("--metadata-only")
-            ? MetadataOnly() : LocalVisionAnalyzer(includeDuplicates: options.has("--duplicates"))
+            ? MetadataOnly() : LocalVisionAnalyzer(
+                includeDuplicates: options.has("--duplicates"), includeSubjectPalette: options.has("--subject")
+            )
         let review = try await client.scanAlbum(album, scanner: PhotoScanner(cacheRoot: cache(options), analyzer: analyzer))
         try review.write(destination)
         print("\(review.photos.count) Immich previews, \(review.analyzed) analyzed, \(review.reused) cached, \(review.issues.count) issues")

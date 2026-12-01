@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>VisionCull — On-Device Photo Culling for Apple Silicon</title>
-  <meta name="description" content="Batch-score, deduplicate, and rank a folder of photos in seconds — entirely on your Mac, using Apple's Neural Engine. No cloud, no subscription.">
+  <meta name="description" content="Rank, review, and tag photos on your Mac with VisionCull, a native Swift app and CLI with Immich album support.">
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
@@ -255,7 +255,7 @@
     <a href="#features">Features</a>
     <a href="#how-it-works">How it works</a>
     <a href="#performance">Performance</a>
-    <a href="https://github.com/echase/VisionCull" class="nav-cta">GitHub →</a>
+    <a href="https://github.com/appdevtk/VisionCull" class="nav-cta">GitHub →</a>
   </div>
 </nav>
 
@@ -265,14 +265,14 @@
     <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="8"/></svg>
     Apple Silicon · Neural Engine · Local-First
   </div>
-  <h1>Cull 500 photos in <em>73 seconds</em>.<br>Zero cloud. Zero subscription.</h1>
-  <p class="hero-sub">VisionCull batch-scores, deduplicates, and ranks a folder of images using Apple's Vision framework — running entirely on the Neural Engine. Your photos never leave your Mac.</p>
+  <h1>Find your <em>best photos</em>.</h1>
+  <p class="hero-sub">Rank similar shots, review tags, and export a shortlist in the native macOS app or Swift CLI. Open a photo folder, your Apple Photos library, or an Immich album.</p>
   <div class="hero-actions">
-    <a href="https://github.com/echase/VisionCull" class="btn-primary">
+    <a href="https://github.com/appdevtk/VisionCull" class="btn-primary">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0 0 24 12c0-6.63-5.37-12-12-12z"/></svg>
       View on GitHub
     </a>
-    <a href="docs/case-study.md" class="btn-secondary">Read the case study →</a>
+    <a href="https://github.com/appdevtk/VisionCull/blob/codex/swift-photo-workflow/docs/case-study.md" class="btn-secondary">Read the case study →</a>
   </div>
 </div>
 
@@ -281,7 +281,7 @@
   <div class="stat-band-inner">
     <div>
       <div class="stat-value">73s</div>
-      <div class="stat-label">wall time for 483 images<br>on M1 Pro</div>
+      <div class="stat-label">original prototype<br>483 images on M1 Pro</div>
     </div>
     <div>
       <div class="stat-value">88%</div>
@@ -302,23 +302,23 @@
 <section class="how-it-works" id="how-it-works">
   <div class="section-inner">
     <div class="section-label">How it works</div>
-    <h2>One command. Fully ranked selects.</h2>
-    <p class="section-sub">VisionCull runs the full pipeline locally — no model downloads, no API keys, no internet connection required.</p>
+    <h2>From a photo batch to a shortlist.</h2>
+    <p class="section-sub">Apple Vision computes local scores. Immich albums can be scored from their cached previews.</p>
     <div class="steps">
       <div class="step">
         <div class="step-num">1</div>
         <h3>Scan &amp; score</h3>
-        <p>Every image is scored for aesthetic quality using <code>VNCalculateImageAestheticsScoresRequest</code> on the Neural Engine. Composition, lighting, visual appeal — evaluated in ~10ms per image on warm hardware.</p>
+        <p>Apple Vision scores aesthetic quality and identifies subjects. VisionCull reads the existing metadata alongside the analysis.</p>
       </div>
       <div class="step">
         <div class="step-num">2</div>
         <h3>Cluster duplicates</h3>
-        <p>Feature vectors from <code>VNGenerateImageFeaturePrintRequest</code> are compared via cosine distance. Near-identical shots are grouped; only the highest-scoring image from each cluster advances.</p>
+        <p>Optionally group similar shots by their Vision feature prints and keep the highest-scoring photo in each group.</p>
       </div>
       <div class="step">
         <div class="step-num">3</div>
         <h3>Rank &amp; select</h3>
-        <p>Surviving images are ranked by aesthetic score, filtered by classification labels if requested, and the top N are copied to your output folder — named and ranked.</p>
+        <p>Filter by score or tags, mark the top picks for review, and export your selection. Local originals can be copied with their ranks in the filenames.</p>
       </div>
     </div>
   </div>
@@ -329,17 +329,17 @@
   <div class="section-inner">
     <div class="section-label">Features</div>
     <h2>Everything the Neural Engine already knows.</h2>
-    <p class="section-sub">Built on Vision framework APIs that ship with macOS — no model downloads, no third-party dependencies beyond three pip packages.</p>
+    <p class="section-sub">Built in Swift with the Vision framework included in macOS.</p>
     <div class="features-grid">
       <div class="feature-card">
         <span class="feature-icon">✦</span>
         <h3>Aesthetic scoring</h3>
-        <p>Apple's <code>VNCalculateImageAestheticsScoresRequest</code> scores composition, lighting, and visual appeal. Utility images (screenshots, documents) are automatically flagged and filtered.</p>
+        <p>Apple Vision scores aesthetic quality and flags utility images. You can exclude those images from the shortlist.</p>
       </div>
       <div class="feature-card">
         <span class="feature-icon">⊗</span>
         <h3>Duplicate detection</h3>
-        <p>Feature embedding similarity clusters near-identical shots. Configurable cosine similarity threshold (default 0.92). Best-scoring image from each cluster advances; others are logged as rejects.</p>
+        <p>Adjust the similarity threshold to keep the highest-scoring photo from each group of near-identical shots.</p>
       </div>
       <div class="feature-card">
         <span class="feature-icon">◈</span>
@@ -349,17 +349,17 @@
       <div class="feature-card">
         <span class="feature-icon">◉</span>
         <h3>Subject-aware palettes</h3>
-        <p>Foreground instance masking extracts a subject color palette independent of the scene background. Two palettes per image: <code>subject_colors</code> (arrangement, product) and <code>dominant_colors</code> (full frame).</p>
+        <p>Foreground masking estimates the subject's coverage and color palette alongside the full-frame palette.</p>
       </div>
       <div class="feature-card">
         <span class="feature-icon">▦</span>
         <h3>HTML contact sheet</h3>
-        <p>Generate an interactive grid of your selects with score bars, hover-revealed palettes, classification labels, and a lightbox with keyboard navigation. Self-contained single HTML file.</p>
+        <p>Export a self-contained grid of top picks with their scores, labels, palettes, and a photo viewer with keyboard navigation.</p>
       </div>
       <div class="feature-card">
         <span class="feature-icon">◎</span>
         <h3>JSON report</h3>
-        <p>Full structured output: aesthetic scores, quality flags, classification labels with confidence, color palettes, duplicate cluster IDs, select/reject reasoning. Designed for downstream processing.</p>
+        <p>Export the review, aesthetic scores, classification labels with confidence, palettes, similar groups, and ordered selection.</p>
       </div>
     </div>
   </div>
@@ -370,7 +370,7 @@
   <div class="section-inner">
     <div class="section-label" style="color: rgba(200,169,106,0.7)">Performance</div>
     <h2>M1 Pro benchmarks, real corpus.</h2>
-    <p class="section-sub">Numbers from a production run on 483 floristry images. Not synthetic benchmarks.</p>
+    <p class="section-sub">Results from the original prototype on 483 floristry images.</p>
     <table class="perf-table">
       <thead>
         <tr><th>Metric</th><th>Value</th></tr>
@@ -397,28 +397,18 @@
 <section class="code-section">
   <div class="section-inner">
     <div class="section-label">Install &amp; Run</div>
-    <h2>Three pip packages. That's it.</h2>
-    <p class="section-sub">No model downloads. No API keys. No Docker. Requires macOS 15+ on Apple Silicon.</p>
-<pre><span class="comment"># Clone and install</span>
-git clone https://github.com/echase/VisionCull.git
+    <h2>Build the native app and CLI.</h2>
+    <p class="section-sub">Requires macOS 15 or later and Xcode 16 or later.</p>
+<pre><span class="comment"># Clone and build</span>
+git clone https://github.com/appdevtk/VisionCull.git
 cd VisionCull
-python3 -m venv .venv &amp;&amp; source .venv/bin/activate
-pip install -r requirements.txt
+Scripts/build-macos.sh
+open dist/VisionCull.app
 
-<span class="comment"># Basic run — score and copy top 40 selects</span>
-<span class="cmd">python3 visioncull.py</span> ~/Photos/shoot/ --output ~/selects/
-
-<span class="comment"># Full pipeline — deduplicate, classify, subject analysis</span>
-<span class="cmd">python3 visioncull.py</span> ~/Photos/shoot/ \
-  --output ~/selects/ \
-  --selects 40 \
-  --duplicates --threshold 0.92 \
-  --subject \
-  --report report.json \
-  --rank-prefix
-
-<span class="comment"># Generate HTML contact sheet from report</span>
-<span class="cmd">python3 contact_sheet.py</span> --report report.json</pre>
+<span class="comment"># Scan and export the top 40 photos from the command line</span>
+<span class="cmd">dist/visioncull scan</span> ~/Photos/shoot/ --review shoot.json --subject
+<span class="cmd">dist/visioncull select</span> shoot.json --limit 40 --duplicates \
+  --output ~/selects/ --rank-prefix --report picks.json --contact-sheet picks.html</pre>
   </div>
 </section>
 
@@ -426,14 +416,13 @@ pip install -r requirements.txt
 <section class="privacy-band">
   <div class="section-inner">
     <div class="privacy-text">
-      <h2>Your images stay on your machine.</h2>
-      <p>Every analysis runs on the Neural Engine inside your Mac. No image data is sent to any server. No account required. No usage logging. When the script finishes, nothing has left your local filesystem.</p>
+      <h2>Photo scoring runs locally.</h2>
+      <p>VisionCull ranks photos with Apple Vision on your Mac. It connects to your Immich server when you open an album or sync approved edits. Optional Claude captions send resized previews when requested.</p>
     </div>
     <div class="privacy-points">
-      <div class="privacy-point">No cloud API calls</div>
-      <div class="privacy-point">No account or API key</div>
-      <div class="privacy-point">No model downloads</div>
-      <div class="privacy-point">No usage logging</div>
+      <div class="privacy-point">On-device Vision analysis</div>
+      <div class="privacy-point">Optional Immich integration</div>
+      <div class="privacy-point">XMP sidecar export</div>
       <div class="privacy-point">MIT licensed</div>
     </div>
   </div>
@@ -444,8 +433,8 @@ pip install -r requirements.txt
   <div class="section-inner">
     <div class="section-label">Open Source · MIT</div>
     <h2>Ready to cull faster?</h2>
-    <p>Three pip packages, one command. Works on any folder of photos.</p>
-    <a href="https://github.com/echase/VisionCull" class="btn-primary">
+    <p>Open an album or folder to find, compare, and export your top picks.</p>
+    <a href="https://github.com/appdevtk/VisionCull" class="btn-primary">
       Get VisionCull on GitHub
     </a>
     <a href="docs/case-study.md" class="btn-secondary">Read the build story</a>
@@ -455,7 +444,7 @@ pip install -r requirements.txt
 <!-- FOOTER -->
 <footer>
   <p>VisionCull · Built by <a href="https://wellspringdigital.com">Wellspring Digital</a> · MIT License</p>
-  <p><a href="https://github.com/echase/VisionCull">GitHub</a> · <a href="docs/case-study.md">Case study</a> · <a href="docs/pyobjc_probes.md">pyobjc notes</a></p>
+  <p><a href="https://github.com/appdevtk/VisionCull">GitHub</a> · <a href="https://github.com/appdevtk/VisionCull/blob/codex/swift-photo-workflow/docs/case-study.md">Case study</a></p>
 </footer>
 
 </body>

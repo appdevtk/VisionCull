@@ -2,6 +2,8 @@
 
 *How I built a privacy-first, on-device image curation CLI using pyobjc and Apple Silicon's Neural Engine — and what I learned about binding patterns, memory management, and the real performance ceiling.*
 
+This case study describes the original prototype. The [current Swift app and CLI](../README.md) implement its workflow with the native Vision APIs. The timings below are from the prototype run.
+
 ---
 
 ## The problem
@@ -91,7 +93,6 @@ pyobjc's bindings for the mask extraction methods are incomplete or undocumented
 
 **`CVPixelBufferGetBaseAddress` returns `objc.varlist`, not bytes.** You can't pass it directly to numpy. The path that works: `CIContext` → render to `CGImage` → export as JPEG/PNG bytes → numpy array → alpha channel filter. One extra render step, but reliable.
 
-All four patterns are documented in [`docs/pyobjc_probes.md`](pyobjc_probes.md) for reference.
 
 The subject lifting pipeline, once working, produces meaningful results. From a corpus of 483 floristry images, 88% (425/483) produced detectable foreground subjects. The 12% failure cases cluster predictably: full-frame table shots where the "foreground" is ambiguous, outdoor installations where sky and subject blend, and a handful of edge cases where the arrangement is entirely white against a white background (the Vision segmenter correctly identifies no salient foreground).
 
@@ -144,7 +145,7 @@ The JSON report structures each image with its full analysis:
 }
 ```
 
-The contact sheet generator (`contact_sheet.py`) turns this report into an interactive HTML grid — ranked thumbnails with score bars, hover-revealed palettes and labels, and a lightbox with full EXIF detail. The entire thing is a self-contained HTML file with inline CSS and JS.
+The prototype's contact sheet generator turned this report into an interactive HTML grid with thumbnails, palettes, labels, and a lightbox. The Swift tool also exports a self-contained HTML contact sheet.
 
 ---
 
@@ -168,6 +169,4 @@ A Conduit Phase 3 will expose the VisionCull scoring functions as co-yield endpo
 
 VisionCull is open-source, MIT licensed, and available at [github.com/echase/VisionCull](https://github.com/echase/VisionCull).
 
-Requirements: macOS 15+, Apple Silicon, Python 3.12+. Install is `pip install -r requirements.txt` (three dependencies: `pyobjc-framework-Vision`, `numpy`, `Pillow`).
-
-The pyobjc binding gotchas are documented in [`docs/pyobjc_probes.md`](pyobjc_probes.md). If you're integrating Vision framework into Python for any use case beyond image culling, that file will save you several hours.
+See the [current build and usage instructions](../README.md) for the native macOS app and Swift CLI.

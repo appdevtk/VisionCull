@@ -19,6 +19,7 @@ struct ImmichSourcePanel: View {
     @Environment(\.dismiss) private var dismiss
     let aliases: [TagAlias]
     let findSimilar: Bool
+    let subjectPalette: Bool
     let open: (Review, ImmichAlbum, ImmichConnection) -> Void
     @State private var server = ""
     @State private var key = ""
@@ -27,14 +28,17 @@ struct ImmichSourcePanel: View {
     @State private var connected = false
     @State private var loading = false
     @State private var scanning: Task<Review, Error>?
+    @State private var progress: ScanProgress?
+    @State private var cancelling = false
     @State private var issue = ""
 
     init(
-        aliases: [TagAlias], findSimilar: Bool, connection: ImmichConnection?,
+        aliases: [TagAlias], findSimilar: Bool, subjectPalette: Bool, connection: ImmichConnection?,
         open: @escaping (Review, ImmichAlbum, ImmichConnection) -> Void
     ) {
         self.aliases = aliases
         self.findSimilar = findSimilar
+        self.subjectPalette = subjectPalette
         self.open = open
         _server = State(initialValue: connection?.server ?? "")
         _key = State(initialValue: connection?.apiKey ?? "")
@@ -60,9 +64,18 @@ struct ImmichSourcePanel: View {
             }.disabled(busy)
             if connected && albums.isEmpty { Text("No albums found for this account.").foregroundStyle(.secondary) }
             if !issue.isEmpty { Text(issue).foregroundStyle(.red).textSelection(.enabled) }
+            if let progress {
+                ScanProgressView(progress: progress)
+            } else if loading {
+                ProgressView("Loading albums…").progressViewStyle(.linear)
+            }
             HStack {
-                if busy { ProgressView().controlSize(.small) }
-                if scanning != nil { Button("Cancel Scan") { scanning?.cancel() } }
+                if scanning != nil {
+                    Button(cancelling ? "Cancelling…" : "Cancel Scan") {
+                        cancelling = true
+                        scanning?.cancel()
+                    }.disabled(cancelling)
+                }
                 Spacer()
                 Button("Cancel") { dismiss() }.disabled(busy).keyboardShortcut(.cancelAction)
                 Button("Analyze Previews", action: scan)
@@ -106,19 +119,30 @@ struct ImmichSourcePanel: View {
         do {
             let connection = connection
             let client = try connection.client(aliases: aliases)
-            let scanner = PhotoScanner(analyzer: LocalVisionAnalyzer(includeDuplicates: findSimilar))
+            let scanner = PhotoScanner(analyzer: LocalVisionAnalyzer(includeDuplicates: findSimilar, includeSubjectPalette: subjectPalette))
             issue = ""
-            let operation = Task.detached(priority: .userInitiated) { try await client.scanAlbum(album.id, scanner: scanner) }
+            progress = ScanProgress(.listingAlbum)
+            let (updates, continuation) = AsyncStream<ScanProgress>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            let operation = Task.detached(priority: .userInitiated) {
+                defer { continuation.finish() }
+                return try await client.scanAlbum(album.id, scanner: scanner) { continuation.yield($0) }
+            }
             scanning = operation
             Task {
-                defer { scanning = nil }
+                defer {
+                    scanning = nil
+                    progress = nil
+                    cancelling = false
+                }
+                for await update in updates { progress = update }
                 do {
                     let review = try await operation.value
+                    guard !operation.isCancelled else { throw CancellationError() }
                     open(review, album, connection)
                     dismiss()
-                } catch is CancellationError {
-                    issue = "Scan cancelled."
-                } catch { issue = error.localizedDescription }
+                } catch {
+                    issue = operation.isCancelled ? "Scan cancelled." : error.localizedDescription
+                }
             }
         } catch { issue = error.localizedDescription }
     }

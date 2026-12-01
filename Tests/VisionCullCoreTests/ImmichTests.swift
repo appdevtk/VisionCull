@@ -6,12 +6,27 @@ import XCTest
 @testable import VisionCullCore
 
 final class ImmichTests: XCTestCase {
+    func testAlbumErrorIncludesServerDetailsWithoutEchoingTheKey() async throws {
+        let album = UUID()
+        let client = try client(status: 400) { request in
+            XCTAssertEqual(request.url?.path, "/api/albums/\(album.uuidString.lowercased())")
+            return ["message": ["Not found or no album.read access", "Rejected test-key\n"]]
+        }
+        do {
+            _ = try await client.scanAlbum(album)
+            XCTFail("An album error should fail the scan")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("HTTP 400. Not found or no album.read access · Rejected [redacted]"))
+            XCTAssertFalse(error.localizedDescription.contains("test-key"))
+        }
+    }
+
     func testMismatchedAssetIDDoesNotWriteToServer() async throws {
         let asset = UUID()
         let photo = try makePhoto()
         let client = try client { request in
             XCTAssertEqual(request.httpMethod, "GET")
-            XCTAssertEqual(request.url?.path, "/api/assets/\(asset)")
+            XCTAssertEqual(request.url?.path, "/api/assets/\(asset.uuidString.lowercased())")
             return ["id": asset.uuidString, "checksum": "different", "type": "IMAGE", "isTrashed": false]
         }
         do {
@@ -27,7 +42,7 @@ final class ImmichTests: XCTestCase {
         let album = UUID()
         let photo = try makePhoto()
         let client = try client { request in
-            if request.httpMethod == "GET", request.url?.path == "/api/albums/\(album)" {
+            if request.httpMethod == "GET", request.url?.path == "/api/albums/\(album.uuidString.lowercased())" {
                 return ["id": album.uuidString]
             }
             XCTAssertEqual(request.httpMethod, "POST")
@@ -53,7 +68,7 @@ final class ImmichTests: XCTestCase {
         photo.metadata.latitude = 0
         photo.metadata.longitude = 0
         let client = try client { request in
-            XCTAssertEqual(request.url?.path, "/api/assets/\(asset)")
+            XCTAssertEqual(request.url?.path, "/api/assets/\(asset.uuidString.lowercased())")
             if request.httpMethod == "PUT" {
                 let data = try Self.requestBody(request)
                 let values = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -79,7 +94,7 @@ final class ImmichTests: XCTestCase {
         let existing = ["id": moodID.uuidString, "value": "Stimmungen/Ruhig"]
         let otherMood = ["id": otherMoodID.uuidString, "value": "VisionCull/Moods/Calm"]
         let topic = ["id": topicID.uuidString, "value": "Themen/Reise"]
-        let stylePath = "VisionCull/Styles/Warm tones"
+        let stylePath = "Styles/Warm tones"
         let style = ["id": styleID.uuidString, "value": stylePath]
         var photo = try makePhoto()
         photo.metadata = PhotoMetadata(topics: ["Travel"], moods: ["Calm"], styles: ["Warm tones"], rating: 4)
@@ -88,20 +103,20 @@ final class ImmichTests: XCTestCase {
             switch (request.httpMethod, request.url?.path) {
             case ("GET", "/api/tags"):
                 return [existing, otherMood, topic]
-            case ("PUT", "/api/assets/\(asset)"):
+            case ("PUT", "/api/assets/\(asset.uuidString.lowercased())"):
                 let values = try XCTUnwrap(JSONSerialization.jsonObject(with: Self.requestBody(request)) as? [String: Int])
                 XCTAssertEqual(values, ["rating": 4])
             case ("PUT", "/api/tags"):
                 let values = try XCTUnwrap(JSONSerialization.jsonObject(with: Self.requestBody(request)) as? [String: [String]])
                 XCTAssertEqual(values["tags"], [stylePath])
-                return [style, ["id": relatedParent.uuidString, "value": "VisionCull/Styles"]]
+                return [style, ["id": relatedParent.uuidString, "value": "Styles"]]
             case ("PUT", "/api/tags/assets"):
                 let values = try XCTUnwrap(JSONSerialization.jsonObject(with: Self.requestBody(request)) as? [String: [String]])
-                XCTAssertEqual(values["assetIds"], [asset.uuidString])
-                XCTAssertEqual(Set(values["tagIds"] ?? []), Set([topicID.uuidString, styleID.uuidString]))
+                XCTAssertEqual(values["assetIds"], [asset.uuidString.lowercased()])
+                XCTAssertEqual(Set(values["tagIds"] ?? []), Set([topicID, styleID].map { $0.uuidString.lowercased() }))
                 associated.set()
                 return ["count": 2]
-            case ("GET", "/api/assets/\(asset)"):
+            case ("GET", "/api/assets/\(asset.uuidString.lowercased())"):
                 break
             default:
                 XCTFail("Unexpected request: \(request)")
@@ -113,6 +128,26 @@ final class ImmichTests: XCTestCase {
         }
         try await client.update(photo, assetID: asset)
         XCTAssertTrue(associated.value)
+    }
+
+    func testPreviewReusesLegacyTagsAndCreatesShortPathsForNewTags() async throws {
+        let asset = UUID()
+        let legacy = ["id": UUID().uuidString, "value": "VisionCull/Topics/Travel"]
+        var photo = try makePhoto()
+        photo.metadata = PhotoMetadata(topics: ["Travel"], moods: ["Calm"], styles: ["Cool tones"])
+        let client = try client { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            if request.url?.path == "/api/tags" { return [legacy] }
+            return ["id": asset.uuidString, "checksum": "test-checksum", "type": "IMAGE", "isTrashed": false]
+        }
+
+        let rows = try await client.previewBatch([ImmichBatchRequest(photo: photo, intent: .update(asset))])
+        let row = try XCTUnwrap(rows.first)
+        XCTAssertTrue(row.isReady)
+        XCTAssertTrue(row.hasChanges)
+        XCTAssertEqual(row.existingTagsToAttach, ["VisionCull/Topics/Travel"])
+        XCTAssertEqual(row.newTags, ["Moods/Calm", "Styles/Cool tones"])
+        XCTAssertTrue(row.fieldChanges.isEmpty)
     }
 
     func testAmbiguousCatalogStopsBeforeUpdatingTheAsset() async throws {
@@ -144,7 +179,7 @@ final class ImmichTests: XCTestCase {
         let albumAttached = AttachmentRecord()
         let client = try client { request in
             switch (request.httpMethod, request.url?.path) {
-            case ("GET", "/api/albums/\(album)"):
+            case ("GET", "/api/albums/\(album.uuidString.lowercased())"):
                 return ["id": album.uuidString]
             case ("POST", "/api/assets/bulk-upload-check"):
                 let body = try Self.requestBody(request)
@@ -155,12 +190,12 @@ final class ImmichTests: XCTestCase {
                 XCTAssertEqual(request.value(forHTTPHeaderField: "x-immich-checksum"), "test-checksum")
                 XCTAssertTrue(request.value(forHTTPHeaderField: "Content-Type")?.hasPrefix("multipart/form-data") == true)
                 return ["id": asset.uuidString, "status": "created"]
-            case ("GET", "/api/assets/\(asset)"):
+            case ("GET", "/api/assets/\(asset.uuidString.lowercased())"):
                 return ["id": asset.uuidString, "checksum": "test-checksum", "type": "IMAGE", "isTrashed": false]
-            case ("PUT", "/api/albums/\(album)/assets"):
+            case ("PUT", "/api/albums/\(album.uuidString.lowercased())/assets"):
                 let body = try Self.requestBody(request)
                 let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: [String]])
-                XCTAssertEqual(json["ids"], [asset.uuidString])
+                XCTAssertEqual(json["ids"], [asset.uuidString.lowercased()])
                 albumAttached.set()
                 return [["id": asset.uuidString, "success": true]]
             default:
@@ -201,7 +236,7 @@ final class ImmichTests: XCTestCase {
                 return ["assets": ["items": [["id": id.uuidString, "checksum": "test-checksum", "type": "IMAGE", "isTrashed": false]]]]
             }
             XCTAssertEqual(request.httpMethod, "GET")
-            XCTAssertEqual(request.url?.path, "/api/assets/\(id)")
+            XCTAssertEqual(request.url?.path, "/api/assets/\(id.uuidString.lowercased())")
             return [
                 "id": id.uuidString, "checksum": "test-checksum", "type": "IMAGE", "isTrashed": false,
                 "exifInfo": ["description": remoteChanged.value ? "Concurrent edit" : "Original caption"],
@@ -229,7 +264,7 @@ final class ImmichTests: XCTestCase {
                 return ["assets": ["items": items]]
             }
             if request.httpMethod == "PUT" {
-                XCTAssertEqual(request.url?.path, "/api/assets/\(id)")
+                XCTAssertEqual(request.url?.path, "/api/assets/\(id.uuidString.lowercased())")
                 wrote.set()
             } else { XCTAssertEqual(request.httpMethod, "GET") }
             return ["id": id.uuidString, "checksum": "test-checksum", "type": "IMAGE", "isTrashed": false]
@@ -271,11 +306,11 @@ final class ImmichTests: XCTestCase {
         try XCTUnwrap(request.httpBody)
     }
 
-    private func client(handler: @escaping @Sendable (URLRequest) throws -> Any) throws -> ImmichClient {
+    private func client(status: Int = 200, handler: @escaping @Sendable (URLRequest) throws -> Any) throws -> ImmichClient {
         let load: @Sendable (URLRequest) throws -> (Data, URLResponse) = { request in
             let body = try JSONSerialization.data(withJSONObject: handler(request))
             let response = try XCTUnwrap(HTTPURLResponse(
-                url: XCTUnwrap(request.url), statusCode: 200, httpVersion: "1.1",
+                url: XCTUnwrap(request.url), statusCode: status, httpVersion: "1.1",
                 headerFields: ["Content-Type": "application/json"]
             ))
             return (body, response)

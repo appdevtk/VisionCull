@@ -1,13 +1,26 @@
-.venv/
-__pycache__/
-*.json
-thumbs/
-contact_sheet*.html
-.DS_Store
-output/
-selects/
-tests/phase_a_corpus.txt
+# SwiftPM, Xcode, and local builds
+/.build/
+/.swiftpm/
+/DerivedData/
+/dist/
+xcuserdata/
 
-.build/
-.swiftpm/
-dist/
+# Local machine and tool state
+.DS_Store
+/.serena/
+/.env
+/.env.local
+
+# Local review and export output
+/output/
+/selects/
+/trip-picks/
+/xmp-export/
+/review.json
+/immich-review.json
+/trip.json
+/trip-picks.json
+/trip-picks.html
+/VisionCull Review.json
+/VisionCull Top Picks.json
+/VisionCull Top Picks.html

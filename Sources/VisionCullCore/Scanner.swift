@@ -10,6 +10,25 @@ public protocol PhotoAnalyzer: Sendable {
     func analyze(_ file: URL) throws -> ImageAnalysis
 }
 
+public struct ScanProgress: Equatable, Sendable {
+    public enum Phase: Equatable, Sendable {
+        case findingPhotos, listingAlbum, preparingImmichPreviews, preparingApplePhotos
+        case analyzingPhotos, preparingReview, groupingSimilarPhotos
+    }
+
+    public let phase: Phase
+    public let completed: Int
+    public let total: Int?
+
+    public init(_ phase: Phase, completed: Int = 0, total: Int? = nil) {
+        self.phase = phase
+        self.completed = completed
+        self.total = total
+    }
+}
+
+public typealias ScanProgressHandler = @Sendable (ScanProgress) -> Void
+
 public struct PhotoInput: Sendable {
     public let id: String
     public let file: URL
@@ -49,7 +68,8 @@ public struct PhotoScanner: Sendable {
         self.analyzer = analyzer
     }
 
-    public func scan(folder: URL) throws -> Review {
+    public func scan(folder: URL, onProgress: ScanProgressHandler? = nil) throws -> Review {
+        onProgress?(ScanProgress(.findingPhotos))
         let rootPath = try Self.canonicalPath(folder)
         let root = URL(fileURLWithPath: rootPath, isDirectory: true)
         let prefix = rootPath == "/" ? "/" : rootPath + "/"
@@ -87,17 +107,22 @@ public struct PhotoScanner: Sendable {
                     }
                     let relative = String(path.dropFirst(prefix.count))
                     inputs.append(PhotoInput(id: path, file: URL(fileURLWithPath: path), relativePath: relative))
+                    if inputs.count.isMultiple(of: 32) {
+                        onProgress?(ScanProgress(.findingPhotos, completed: inputs.count))
+                    }
                 }
             } catch {
                 issues.append(ScanIssue(path: file.path, message: error.localizedDescription))
             }
         }
-        var review = try inspect(inputs.sorted { $0.relativePath < $1.relativePath })
+        var review = try inspect(inputs.sorted { $0.relativePath < $1.relativePath }, onProgress: onProgress)
         review.issues.insert(contentsOf: issues, at: 0)
         return review
     }
 
-    public func inspect(_ inputs: [PhotoInput]) throws -> Review {
+    public func inspect(_ inputs: [PhotoInput], onProgress: ScanProgressHandler? = nil) throws -> Review {
+        let total = inputs.count
+        onProgress?(ScanProgress(.analyzingPhotos, total: total))
         let cache = cacheRoot.appendingPathComponent("analysis", isDirectory: true)
         try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
         var entries = [PhotoEntry]()
@@ -105,7 +130,7 @@ public struct PhotoScanner: Sendable {
         var analyzed = 0
         var reused = 0
 
-        for input in inputs {
+        for (index, input) in inputs.enumerated() {
             try Task.checkCancellation()
             do {
                 let revision = try FileRevision.read(input.file)
@@ -141,7 +166,10 @@ public struct PhotoScanner: Sendable {
             } catch {
                 issues.append(ScanIssue(path: input.relativePath, message: error.localizedDescription))
             }
+            onProgress?(ScanProgress(.analyzingPhotos, completed: index + 1, total: total))
         }
+        try Task.checkCancellation()
+        onProgress?(ScanProgress(.preparingReview))
         let proposed = try TagVocabulary(root: cacheRoot).propose(for: entries)
         return Review(photos: proposed, issues: issues, analyzed: analyzed, reused: reused)
     }

@@ -184,6 +184,11 @@ struct TagRules {
     }
 }
 
+public struct ApprovalPreview: Sendable {
+    public let metadata: [String: PhotoMetadata]
+    public let problems: [String: String]
+}
+
 public struct TagVocabulary: Sendable {
     public let root: URL
 
@@ -213,48 +218,77 @@ public struct TagVocabulary: Sendable {
         }
     }
 
+    public func previewApproval(_ review: Review, ids: Set<String>) throws -> ApprovalPreview {
+        try resolveApproval(review, ids: ids, profile: read())
+    }
+
     /// Resolve the entire batch before saving the review or updating what has been learned.
-    public func approve(_ review: Review, ids: Set<String>, save: (Review) throws -> Void = { _ in }) throws -> Review {
+    public func approve(
+        _ review: Review, ids: Set<String>, expected: [String: PhotoMetadata]? = nil,
+        save: (Review) throws -> Void = { _ in }
+    ) throws -> Review {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let lock = try FileAccessLock(url: root.appendingPathComponent("tag-vocabulary.lock"))
         defer { withExtendedLifetime(lock) {} }
         var profile = try read()
-        let rules = TagRules(custom: try ReviewLibrary(root: root).read().aliases)
-        var updated = review
-        let ordered = profile.examples.keys.sorted().compactMap { profile.examples[$0]?.labels }
-        let existing = review.photos.flatMap { photo in
-            photo.approved && !ids.contains(photo.id) ? [Labels(photo.metadata), Labels(photo.existing)] : [Labels(photo.existing)]
-        }
-        var vocabulary = makeVocabulary(approved: ordered, sources: existing)
-
-        for i in updated.photos.indices where ids.contains(updated.photos[i].id) {
-            var photo = updated.photos[i]
-            var metadata = try photo.metadata.validated()
-            for group in TagGroup.allCases {
-                var seen = Set<String>()
-                let tags = metadata[keyPath: group.field]
-                var resolved = [String]()
-                for tag in tags {
-                    let available = vocabulary[group] ?? []
-                    do {
-                        let match = try rules.resolve(tag, in: group, candidates: available, enforceUserPreference: true)
-                        if seen.insert(match.name.lowercased()).inserted { resolved.append(match.name) }
-                        if !match.existing { vocabulary[group, default: []].append(match.name) }
-                    } catch {
-                        throw WorkflowError.message("\(photo.relativePath): \(error.localizedDescription)")
-                    }
-                }
-                metadata[keyPath: group.field] = resolved
+        let preview = try resolveApproval(review, ids: ids, profile: profile)
+        for photo in review.photos {
+            if let problem = preview.problems[photo.id] {
+                throw WorkflowError.message("\(photo.relativePath): \(problem)")
             }
-            photo.metadata = metadata
-            photo.approved = true
-            updated.photos[i] = photo
+        }
+        if let expected, expected != preview.metadata {
+            throw WorkflowError.message("The metadata or tag names changed. Review the updated approval preview.")
+        }
+        var updated = review
+        for index in updated.photos.indices {
+            let photo = updated.photos[index]
+            guard let metadata = preview.metadata[photo.id] else { continue }
+            updated.photos[index].metadata = metadata
+            updated.photos[index].approved = true
             profile.examples[photo.id] = Example(labels: Labels(metadata), evidence: Labels(photo.analysis))
         }
 
         try save(updated)
         try write(profile)
         return updated
+    }
+
+    private func resolveApproval(_ review: Review, ids: Set<String>, profile: Profile) throws -> ApprovalPreview {
+        let rules = TagRules(custom: try ReviewLibrary(root: root).read().aliases)
+        let ordered = profile.examples.keys.sorted().compactMap { profile.examples[$0]?.labels }
+        let existing = review.photos.flatMap { photo in
+            photo.approved && !ids.contains(photo.id) ? [Labels(photo.metadata), Labels(photo.existing)] : [Labels(photo.existing)]
+        }
+        var vocabulary = makeVocabulary(approved: ordered, sources: existing)
+        var resolved = [String: PhotoMetadata]()
+        var problems = [String: String]()
+        for photo in review.photos where ids.contains(photo.id) {
+            try Task.checkCancellation()
+            var stagedVocabulary = vocabulary
+            do {
+                resolved[photo.id] = try approvalMetadata(photo.metadata, vocabulary: &stagedVocabulary, rules: rules)
+                vocabulary = stagedVocabulary
+            } catch {
+                problems[photo.id] = error.localizedDescription
+            }
+        }
+        return ApprovalPreview(metadata: resolved, problems: problems)
+    }
+
+    private func approvalMetadata(_ value: PhotoMetadata, vocabulary: inout [TagGroup: [String]], rules: TagRules) throws -> PhotoMetadata {
+        var metadata = try value.validated()
+        for group in TagGroup.allCases {
+            var seen = Set<String>()
+            var resolved = [String]()
+            for tag in metadata[keyPath: group.field] {
+                let match = try rules.resolve(tag, in: group, candidates: vocabulary[group] ?? [], enforceUserPreference: true)
+                if seen.insert(match.name.lowercased()).inserted { resolved.append(match.name) }
+                if !match.existing { vocabulary[group, default: []].append(match.name) }
+            }
+            metadata[keyPath: group.field] = resolved
+        }
+        return metadata
     }
 
     public func forget(_ photoID: String) throws {

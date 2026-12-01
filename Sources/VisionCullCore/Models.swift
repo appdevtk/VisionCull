@@ -10,6 +10,13 @@ public enum WorkflowError: LocalizedError {
     }
 }
 
+public struct MetadataChange: Equatable, Identifiable, Sendable {
+    public let field: String
+    public let before: String?
+    public let after: String?
+    public var id: String { field }
+}
+
 public struct PhotoMetadata: Codable, Equatable, Sendable {
     public var subjects: [String]
     public var category: String
@@ -118,11 +125,32 @@ public struct PhotoMetadata: Codable, Equatable, Sendable {
         return proposal
     }
 
-    /// Keep user-confirmed tags portable between Immich and XMP.
+    /// Preserve the XMP keyword namespace used by existing sidecars.
     var structuredKeywords: [String] {
         TagGroup.structured.flatMap { group in
             self[keyPath: group.field].map { group.prefix + $0 }
         }
+    }
+
+    public func changes(from original: PhotoMetadata) -> [MetadataChange] {
+        func text(_ value: String) -> String? { value.isEmpty ? nil : value }
+        func gps(_ value: PhotoMetadata) -> String? {
+            guard let latitude = value.latitude, let longitude = value.longitude else { return nil }
+            return "\(latitude), \(longitude)"
+        }
+        let tags = TagGroup.allCases.map { group in
+            MetadataChange(field: group.rawValue,
+                           before: text(original[keyPath: group.field].joined(separator: ", ")),
+                           after: text(self[keyPath: group.field].joined(separator: ", ")))
+        }
+        let fields = [
+            MetadataChange(field: "Description", before: text(original.description), after: text(description)),
+            MetadataChange(field: "Category", before: text(original.category), after: text(category)),
+            MetadataChange(field: "Stars", before: original.rating.map(String.init), after: rating.map(String.init)),
+            MetadataChange(field: "Capture date", before: text(original.capturedAt), after: text(capturedAt)),
+            MetadataChange(field: "GPS", before: gps(original), after: gps(self)),
+        ]
+        return (fields + tags).filter { $0.before != $0.after }
     }
 
     mutating func addKeyword(_ keyword: String) {
@@ -164,6 +192,16 @@ public enum TagGroup: String, CaseIterable, Codable, Sendable {
     }
 }
 
+public struct ImageClassification: Codable, Equatable, Sendable {
+    public let name: String
+    public let confidence: Float
+}
+
+public struct SubjectPalette: Codable, Equatable, Sendable {
+    public let colors: [String]
+    public let coverage: Double
+}
+
 public struct ImageAnalysis: Codable, Equatable, Sendable {
     public var subjects: [String]
     public var category: String
@@ -175,12 +213,15 @@ public struct ImageAnalysis: Codable, Equatable, Sendable {
     public var styles: [String]?
     public var isUtility: Bool?
     public var appearance: ImageAppearance?
+    public var classifications: [ImageClassification]?
+    public var subjectPalette: SubjectPalette?
 
     public init(
         subjects: [String] = [], category: String = "", description: String = "",
         aestheticScore: Float? = nil, featurePrint: [Float]? = nil,
         topics: [String]? = nil, moods: [String]? = nil, styles: [String]? = nil,
-        isUtility: Bool? = nil, appearance: ImageAppearance? = nil
+        isUtility: Bool? = nil, appearance: ImageAppearance? = nil,
+        classifications: [ImageClassification]? = nil, subjectPalette: SubjectPalette? = nil
     ) {
         self.subjects = subjects
         self.category = category
@@ -192,6 +233,8 @@ public struct ImageAnalysis: Codable, Equatable, Sendable {
         self.styles = styles
         self.isUtility = isUtility
         self.appearance = appearance
+        self.classifications = classifications
+        self.subjectPalette = subjectPalette
     }
 }
 

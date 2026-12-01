@@ -3,6 +3,48 @@ import XCTest
 @testable import VisionCullCore
 
 final class ReviewToolTests: XCTestCase {
+    func testApprovalPreviewIsReadOnlyAndCommitChecksTheReviewedValues() throws {
+        let root = try temporary()
+        let store = TagVocabulary(root: root)
+        var valid = try photo("valid", metadata: PhotoMetadata(moods: ["Calm"]))
+        valid.metadata.moods = ["Ruhig"]
+        let invalid = try photo("invalid", metadata: PhotoMetadata(rating: 6))
+        let review = Review(photos: [valid, invalid], issues: [], analyzed: 2, reused: 0)
+        let path = root.appendingPathComponent("tag-vocabulary.json").path
+
+        let preview = try store.previewApproval(review, ids: [valid.id, invalid.id])
+        XCTAssertEqual(preview.metadata[valid.id]?.moods, ["Calm"])
+        XCTAssertNotNil(preview.problems[invalid.id])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+        XCTAssertThrowsError(try store.approve(review, ids: [valid.id], expected: [valid.id: valid.metadata]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+
+        let approved = try store.approve(review, ids: [valid.id], expected: preview.metadata)
+        XCTAssertEqual(approved.photos.map(\.approved), [true, false])
+        XCTAssertEqual(approved.photos.first?.metadata.moods, ["Calm"])
+    }
+
+    func testPhotoListSortKeepsNonPicksAndPutsMissingValuesLast() throws {
+        let first = try photo("photo10", metadata: PhotoMetadata(capturedAt: "2026-07-21T12:00:00+02:00", rating: 5),
+                              analysis: ImageAnalysis(aestheticScore: -0.3))
+        let second = try photo("photo2", metadata: PhotoMetadata(capturedAt: "2026-07-21T10:30:00Z", rating: 2),
+                               analysis: ImageAnalysis(aestheticScore: 0.7))
+        let third = try photo("photo20", metadata: PhotoMetadata(capturedAt: "2026-07-21"),
+                              analysis: ImageAnalysis(aestheticScore: .nan))
+        let fourth = try photo("photo1")
+        let photos = [third, fourth, first, second]
+
+        XCTAssertEqual(PhotoListOrder.imported.sorted(photos, ascending: false).map(\.id), photos.map(\.id))
+        XCTAssertEqual(PhotoListOrder.topPicks.sorted(photos, ascending: false, pickRanks: [first.id: 2, third.id: 1]).map(\.id),
+                       [third.id, first.id, second.id, fourth.id])
+        XCTAssertEqual(PhotoListOrder.visionScore.sorted(photos, ascending: false).map(\.id), [second.id, first.id, fourth.id, third.id])
+        XCTAssertEqual(PhotoListOrder.stars.sorted(photos, ascending: false).map(\.id), [first.id, second.id, fourth.id, third.id])
+        XCTAssertEqual(PhotoListOrder.stars.sorted(photos, ascending: true).map(\.id), [second.id, first.id, fourth.id, third.id])
+        XCTAssertEqual(PhotoListOrder.captureDate.sorted(photos, ascending: false).map(\.id), [second.id, first.id, third.id, fourth.id])
+        XCTAssertEqual(PhotoListOrder.captureDate.sorted(photos, ascending: true).map(\.id), [third.id, first.id, second.id, fourth.id])
+        XCTAssertEqual(PhotoListOrder.fileName.sorted(photos, ascending: true).map(\.id), [fourth.id, second.id, first.id, third.id])
+    }
+
     func testSavedSearchUsesCustomAliasesAndBatchEditResetsApproval() throws {
         let root = try temporary()
         let library = ReviewLibrary(root: root)

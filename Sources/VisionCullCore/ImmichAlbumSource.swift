@@ -25,16 +25,21 @@ extension ImmichClient {
     }
 
     /// Downloads only preview derivatives. Asset metadata and identity come from Immich directly.
-    public func scanAlbum(_ albumID: UUID, scanner: PhotoScanner = PhotoScanner()) async throws -> Review {
-        let response: AlbumDetail = try await send("GET", "albums/\(albumID.uuidString)")
+    public func scanAlbum(
+        _ albumID: UUID, scanner: PhotoScanner = PhotoScanner(), onProgress: ScanProgressHandler? = nil
+    ) async throws -> Review {
+        onProgress?(ScanProgress(.listingAlbum))
+        let response: AlbumDetail = try await send("GET", "albums/\(albumID.immichID)")
         guard response.id == albumID else { throw WorkflowError.message("Immich returned a different album.") }
         let listing: [Asset]
         if let assets = response.assets { listing = assets }
-        else { listing = try await albumAssets(albumID) }
+        else { listing = try await albumAssets(albumID, onProgress: onProgress) }
         var inputs = [PhotoInput]()
         var issues = [ScanIssue]()
         var seen = Set<UUID>()
-        for asset in listing where asset.type == "IMAGE" && !asset.isTrashed && seen.insert(asset.id).inserted {
+        let photos = listing.filter { $0.type == "IMAGE" && !$0.isTrashed && seen.insert($0.id).inserted }
+        onProgress?(ScanProgress(.preparingImmichPreviews, total: photos.count))
+        for (index, asset) in photos.enumerated() {
             try Task.checkCancellation()
             let filename = Self.displayFilename(asset.originalFileName, fallback: asset.id)
             do {
@@ -54,28 +59,31 @@ extension ImmichClient {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                try Task.checkCancellation()
                 issues.append(ScanIssue(path: filename, message: error.localizedDescription))
             }
+            onProgress?(ScanProgress(.preparingImmichPreviews, completed: index + 1, total: photos.count))
         }
         try Task.checkCancellation()
-        var review = try scanner.inspect(inputs)
+        var review = try scanner.inspect(inputs, onProgress: onProgress)
         review.issues.insert(contentsOf: issues, at: 0)
         return review
     }
 
-    private func albumAssets(_ albumID: UUID) async throws -> [Asset] {
+    private func albumAssets(_ albumID: UUID, onProgress: ScanProgressHandler?) async throws -> [Asset] {
         var current = 1
         var assets = [Asset]()
         var seen = Set<UUID>()
         while true {
             try Task.checkCancellation()
             let result: AlbumSearch = try await send("POST", "search/metadata", body: [
-                "albumIds": [albumID.uuidString], "type": "IMAGE", "page": current, "size": 100,
+                "albumIds": [albumID.immichID], "type": "IMAGE", "page": current, "size": 100,
             ])
             if !result.assets.items.allSatisfy({ seen.insert($0.id).inserted }) {
                 throw WorkflowError.message("Immich returned repeated album pages. Retry the scan.")
             }
             assets += result.assets.items
+            onProgress?(ScanProgress(.listingAlbum, completed: assets.count))
             guard let next = result.assets.nextPage else {
                 guard result.assets.nextCursor == nil else {
                     throw WorkflowError.message("Immich did not provide a page number for the rest of this album.")

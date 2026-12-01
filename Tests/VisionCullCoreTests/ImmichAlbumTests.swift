@@ -12,7 +12,21 @@ final class ImmichAlbumTests: XCTestCase {
         let albums = try await client.albums()
         XCTAssertEqual(albums.map(\.albumName), ["Trip"])
         let scanner = PhotoScanner(cacheRoot: try temporary(), analyzer: PreviewAnalyzer())
-        var review = try await client.scanAlbum(mock.album, scanner: scanner)
+        let (updates, progress) = AsyncStream<ScanProgress>.makeStream()
+        var review = try await client.scanAlbum(try XCTUnwrap(albums.first?.id), scanner: scanner) { progress.yield($0) }
+        progress.finish()
+        var observed = [ScanProgress]()
+        for await update in updates { observed.append(update) }
+        XCTAssertEqual(observed, [
+            ScanProgress(.listingAlbum),
+            ScanProgress(.listingAlbum, completed: 1),
+            ScanProgress(.listingAlbum, completed: 2),
+            ScanProgress(.preparingImmichPreviews, total: 1),
+            ScanProgress(.preparingImmichPreviews, completed: 1, total: 1),
+            ScanProgress(.analyzingPhotos, total: 1),
+            ScanProgress(.analyzingPhotos, completed: 1, total: 1),
+            ScanProgress(.preparingReview),
+        ])
         XCTAssertEqual(review.issues.count, 0)
         XCTAssertEqual(review.analyzed, 1)
         XCTAssertEqual(mock.downloads, 1)
@@ -31,6 +45,9 @@ final class ImmichAlbumTests: XCTestCase {
         XCTAssertEqual(first.analysis.subjects, ["flower"])
         XCTAssertEqual(first.metadata.subjects, ["Flowers"])
         XCTAssertEqual(mock.patchCount, 0)
+        let picks = try PhotoSelection.rank(review.photos, options: PhotoSelectionOptions())
+        XCTAssertEqual(picks.photos.map { $0.immichSource?.assetID }, [mock.image])
+        XCTAssertThrowsError(try picks.copyOriginals(to: temporary(), rankPrefix: true))
 
         mock.bumpRevision()
         let rescan = try await client.scanAlbum(mock.album, scanner: scanner)
@@ -47,7 +64,16 @@ final class ImmichAlbumTests: XCTestCase {
         XCTAssertEqual(mock.patchCount, 0)
         XCTAssertEqual(plan.first?.assetID, mock.image)
         XCTAssertEqual(plan.first?.metadataChanges, ["Description: Server caption → Confirmed caption"])
+        XCTAssertEqual(plan.first?.fieldChanges.first?.before, "Server caption")
+        XCTAssertEqual(plan.first?.fieldChanges.first?.after, "Confirmed caption")
         XCTAssertEqual(plan.first?.reusedTags, ["Themen/Reise"])
+        XCTAssertTrue(plan.first?.existingTagsToAttach.isEmpty == true)
+
+        var unchanged = review.photos[0]
+        unchanged.metadata = unchanged.existing
+        let noChanges = try await client.previewBatch([ImmichBatchRequest(photo: unchanged)])
+        XCTAssertTrue(noChanges.first?.isReady == true)
+        XCTAssertFalse(try XCTUnwrap(noChanges.first).hasChanges)
 
         let results = try await client.applyBatch(plan)
         XCTAssertNil(results.first?.problem)
@@ -88,6 +114,25 @@ final class ImmichAlbumTests: XCTestCase {
         XCTAssertTrue(review.issues.first?.message.contains("HTTP 404") == true)
     }
 
+    func testCancellingBeforePreviewPreparationStopsTheAlbumScan() async throws {
+        let mock = try PreviewServer()
+        let client = try mock.client()
+        let scanner = PhotoScanner(cacheRoot: try temporary(), analyzer: PreviewAnalyzer())
+        let scan = Task {
+            try await client.scanAlbum(mock.album, scanner: scanner) { progress in
+                if progress.phase == .preparingImmichPreviews {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+            }
+        }
+        do {
+            _ = try await scan.value
+            XCTFail("The scan should finish with a cancellation.")
+        } catch is CancellationError {
+            XCTAssertEqual(mock.downloads, 0)
+        }
+    }
+
     private func temporary() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -100,12 +145,12 @@ private struct PreviewAnalyzer: PhotoAnalyzer {
     let cacheVersion = "fixture-preview"
     func analyze(_ file: URL) throws -> ImageAnalysis {
         XCTAssertEqual(file.pathExtension, "png")
-        return ImageAnalysis(subjects: ["flower"])
+        return ImageAnalysis(subjects: ["flower"], aestheticScore: 0.7)
     }
 }
 
 private final class PreviewServer: @unchecked Sendable {
-    let album = UUID()
+    let album = UUID(uuidString: "12345678-ABCD-4000-8000-012345ABCDEF")!
     let image = UUID()
     let video = UUID()
     private let tag = UUID()
@@ -141,26 +186,28 @@ private final class PreviewServer: @unchecked Sendable {
     private func respond(_ request: URLRequest) throws -> (Data, URLResponse) {
         let url = try XCTUnwrap(request.url)
         XCTAssertEqual(request.value(forHTTPHeaderField: "x-api-key"), "fixture-key")
-        let asset = [ "id": image.uuidString, "checksum": "checksum-of-original", "type": "IMAGE",
+        let albumID = album.uuidString.lowercased()
+        let imageID = image.uuidString.lowercased()
+        let asset = [ "id": imageID, "checksum": "checksum-of-original", "type": "IMAGE",
                       "isTrashed": false, "originalFileName": "original.HEIC" ] as [String: Any]
         let tags = [["id": tag.uuidString, "value": "Themen/Reise"]]
         let response: Any
         switch (request.httpMethod, url.path) {
         case ("GET", "/api/albums"):
-            response = [["id": album.uuidString, "albumName": "Trip", "assetCount": 2]]
-        case ("GET", "/api/albums/\(album)"):
-            if legacyAlbum { response = ["id": album.uuidString, "assets": [asset]] }
-            else { response = ["id": album.uuidString] }
+            response = [["id": albumID, "albumName": "Trip", "assetCount": 2]]
+        case ("GET", "/api/albums/\(albumID)"):
+            if legacyAlbum { response = ["id": albumID, "assets": [asset]] }
+            else { response = ["id": albumID] }
         case ("POST", "/api/search/metadata"):
             let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
-            XCTAssertEqual(payload["albumIds"] as? [String], [album.uuidString])
+            XCTAssertEqual(payload["albumIds"] as? [String], [albumID])
             let page = payload["page"] as? Int
             if page == 1 { response = ["assets": ["items": [asset], "nextPage": "2"]] }
             else {
                 XCTAssertEqual(page, 2)
                 response = ["assets": ["items": [["id": video.uuidString, "checksum": "video", "type": "VIDEO", "isTrashed": false]]]]
             }
-        case ("GET", "/api/assets/\(image)"), ("PUT", "/api/assets/\(image)"):
+        case ("GET", "/api/assets/\(imageID)"), ("PUT", "/api/assets/\(imageID)"):
             if request.httpMethod == "PUT" {
                 let patch = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: String])
                 XCTAssertEqual(patch, ["description": "Confirmed caption"])
@@ -176,7 +223,7 @@ private final class PreviewServer: @unchecked Sendable {
                 "latitude": 0.0, "longitude": 15.0, "rating": 3,
             ] as [String: Any]
             response = full
-        case ("GET", "/api/assets/\(image)/thumbnail"):
+        case ("GET", "/api/assets/\(imageID)/thumbnail"):
             XCTAssertEqual(url.query, "size=preview")
             lock.withLock { requestCount += 1 }
             let status = missingPreview ? 404 : 200

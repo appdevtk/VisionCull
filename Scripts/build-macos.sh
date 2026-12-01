@@ -7,10 +7,18 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     exit 1
 fi
 
-swift build --configuration release --product VisionCullApp
-swift build --configuration release --product visioncull \
+if [[ -z "${DEVELOPER_DIR:-}" && -x /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild ]]; then
+    selected_developer_dir="$(xcode-select -p 2>/dev/null || true)"
+    if [[ ! -x "$selected_developer_dir/usr/bin/xcodebuild" ]]; then
+        export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+    fi
+fi
+
+swift_build=(xcrun swift build --configuration release "$@")
+"${swift_build[@]}" --product VisionCullApp
+"${swift_build[@]}" --product visioncull \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$PWD/Scripts/CLI-Info.plist"
-bin_dir="$(swift build --configuration release --show-bin-path)"
+bin_dir="$("${swift_build[@]}" --show-bin-path)"
 stage="$(mktemp -d "${TMPDIR:-/tmp}/visioncull-package.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 app="$stage/VisionCull.app"

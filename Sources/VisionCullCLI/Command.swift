@@ -11,16 +11,20 @@ struct Command {
     static let help = """
     VisionCull — local photo review for macOS
 
-      visioncull scan FOLDER --review REVIEW.json [--cache DIR] [--duplicates] [--metadata-only]
-      visioncull photos --review REVIEW.json [--cache DIR] [--limit N] [--offset N] [--icloud] [--duplicates]
+      visioncull scan FOLDER --review REVIEW.json [--cache DIR] [--duplicates] [--subject] [--metadata-only]
+      visioncull photos --review REVIEW.json [--cache DIR] [--limit N] [--offset N] [--icloud] [--duplicates] [--subject]
       visioncull preview REVIEW.json [--search QUERY]
+      visioncull select REVIEW.json [--limit N] [--min-score SCORE] [--tags A,B] [--exclude-utility]
+                        [--duplicates] [--threshold SIMILARITY] [--output DIR] [--rank-prefix]
+                        [--report FILE.json] [--contact-sheet FILE.html]
+      visioncull describe REVIEW.json (--all | --top N | --preset NAME | PHOTO...) [--model ID]
       visioncull edit REVIEW.json PHOTO [--subjects A,B] [--category NAME] [--description TEXT]
                      [--topics A,B] [--moods A,B] [--styles A,B] [--rating 0…5]
                      [--date ISO-8601] [--latitude DECIMAL --longitude DECIMAL | --clear-gps]
       visioncull approve REVIEW.json [--cache DIR] (--all | PHOTO...)
       visioncull export REVIEW.json (--alongside | --output DIR)
       visioncull immich albums --server URL [--cache DIR]
-      visioncull immich scan --server URL --album UUID --review REVIEW.json [--cache DIR] [--duplicates] [--metadata-only]
+      visioncull immich scan --server URL --album UUID --review REVIEW.json [--cache DIR] [--duplicates] [--subject] [--metadata-only]
       visioncull immich update REVIEW.json PHOTO --server URL --asset-id UUID [--album UUID]
       visioncull immich upload REVIEW.json PHOTO --server URL --album UUID
       visioncull immich batch REVIEW.json (--all | --preset NAME | PHOTO...) --server URL [--map FILE.json] [--apply]
@@ -35,6 +39,7 @@ struct Command {
     PHOTO is an exact relative path or ID from preview. Edits clear prior approval.
     Use a rating of 0 to clear stars in the review.
     Immich reads IMMICH_API_KEY from the environment. Batch previews by default. Uploads require a named album for each photo.
+    Describe sends resized previews to Claude and reads ANTHROPIC_API_KEY from the environment.
     Use --cache DIR to share the same local saved searches and aliases across CLI calls.
     """
 
@@ -56,12 +61,14 @@ struct Command {
         case "scan", "photos":
             let isFolder = command == "scan"
             let allowed: Set<String> = isFolder ? ["--review", "--cache"] : ["--review", "--cache", "--limit", "--offset"]
-            let flags: Set<String> = isFolder ? ["--duplicates", "--metadata-only"] : ["--duplicates", "--icloud"]
+            let flags: Set<String> = isFolder ? ["--duplicates", "--subject", "--metadata-only"] : ["--duplicates", "--subject", "--icloud"]
             let options = try Options(args, values: allowed, flags: flags)
             try options.expect(isFolder ? 1 : 0)
             let path = try options.required("--review")
             let analyzer: any PhotoAnalyzer = options.has("--metadata-only")
-                ? MetadataOnly() : LocalVisionAnalyzer(includeDuplicates: options.has("--duplicates"))
+                ? MetadataOnly() : LocalVisionAnalyzer(
+                    includeDuplicates: options.has("--duplicates"), includeSubjectPalette: options.has("--subject")
+                )
             #if !os(macOS)
             if isFolder && !options.has("--metadata-only") {
                 throw WorkflowError.message("Apple Vision requires macOS. Use --metadata-only to exercise the portable workflow.")
@@ -148,6 +155,8 @@ struct Command {
             default: try await immich(args)
             }
         case "search": try searchCommands(args)
+        case "select": try select(args)
+        case "describe": try await describe(args)
         case "batch-edit": try batchEdit(args)
         case "tags": try await tagCommands(args)
         case "find": try find(args)
@@ -160,8 +169,11 @@ struct Command {
     private static func printAppearance(_ analysis: ImageAnalysis) {
         if let score = analysis.aestheticScore { print("  Vision score: \(score)") }
         if analysis.isUtility == true { print("  Vision considers this a utility image.") }
-        guard let look = analysis.appearance else { return }
         let percent = FloatingPointFormatStyle<Double>.Percent.percent.precision(.fractionLength(0))
+        if let subject = analysis.subjectPalette {
+            print("  Foreground \(subject.coverage.formatted(percent)) | Palette \(subject.colors.joined(separator: " "))")
+        }
+        guard let look = analysis.appearance else { return }
         print("  Brightness \(look.brightness.formatted(percent)) | Contrast \(look.contrast.formatted(percent)) | Saturation \(look.saturation.formatted(percent))")
         print("  Deep shadows \(look.shadowFraction.formatted(percent)) | Near-white highlights \(look.highlightFraction.formatted(percent)) | Palette \(look.palette.joined(separator: " "))")
     }
